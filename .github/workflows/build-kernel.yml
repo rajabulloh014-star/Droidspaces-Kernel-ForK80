@@ -16,11 +16,11 @@ on:
       kernel_repo:
         description: Kernel source repository
         required: false
-        default: https://github.com/cnmrlin/android_kernel_xiaomi_sm8650.git
+        default: https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650.git
       kernel_branch:
         description: Kernel source branch
         required: false
-        default: lineage-24.0
+        default: cnb
       remove_protected_exports:
         description: Remove the GKI protected-exports list (only if vendor modules fail with EACCES)
         required: false
@@ -40,8 +40,8 @@ jobs:
     timeout-minutes: 150
 
     env:
-      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/cnmrlin/android_kernel_xiaomi_sm8650.git' }}
-      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'lineage-24.0' }}
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650' }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'cnb' }}
       DEVICE_CODENAME: zorn
       # Pinned to the tree's own build.config.constants CLANG_VERSION for
       # android14-6.1, so the compiler matches what the kernel was written for.
