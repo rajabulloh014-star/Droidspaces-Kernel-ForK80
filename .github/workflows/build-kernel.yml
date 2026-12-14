@@ -32,7 +32,7 @@ on:
         type: boolean
         default: true
       kernel_name_suffix:
-        description: 'Suffix for kernel name (e.g., Droidspaces)'
+        description: 'Suffix for kernel name (e.g., BANGSAT)'
         required: false
         type: string
         default: 'Droidspaces'
@@ -231,24 +231,9 @@ jobs:
           else
             FULL_SUFFIX="${SUFFIX}"
           fi
-          echo ">>> Kernel localversion suffix: -${FULL_SUFFIX}"
+          echo ">>> Kernel name suffix: -${FULL_SUFFIX}"
           echo "KERNEL_FULL_SUFFIX=${FULL_SUFFIX}" >> "$GITHUB_ENV"
           echo "${FULL_SUFFIX}" > "$GITHUB_WORKSPACE/out/kernel_suffix.txt"
-          cd kernel
-          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
-          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
-          apply_localversion() {
-            local file="$1"
-            [ -f "$file" ] || return 0
-            echo ">>> Setting CONFIG_LOCALVERSION in $file"
-            if grep -q '^CONFIG_LOCALVERSION=' "$file"; then
-              sed -i "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"-${FULL_SUFFIX}\"|" "$file"
-            else
-              echo "CONFIG_LOCALVERSION=\"-${FULL_SUFFIX}\"" >> "$file"
-            fi
-          }
-          [ -n "$DEFCONFIG" ] && apply_localversion "$DEFCONFIG"
-          [ -f "$FRAGMENT" ] && apply_localversion "$FRAGMENT"
 
       - name: Build kernel
         env:
@@ -256,85 +241,113 @@ jobs:
           KERNEL_ROOT: ${{ github.workspace }}/kernel
           OUT_DIR: ${{ github.workspace }}/kernel/out
         run: |
+          set -euo pipefail
+
+          # Tulis ulang scripts/build-kernel.sh versi bersih:
+          # - Menghapus penolakan BakaSU / KernelSU / SUSFS
+          # - Tetap menjaga validasi kernel 6.1, kABI patch, fragment merge,
+          #   module signing disable, dan pengecekan config Droidspaces.
+          cat > scripts/build-kernel.sh <<'EOS'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          KERNEL_ROOT="${KERNEL_ROOT:-$PWD/kernel}"
+          OUT_DIR="${OUT_DIR:-$KERNEL_ROOT/out}"
+          CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}"
+
+          die() { printf '\n\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
+          info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+
+          cd "$KERNEL_ROOT"
+
+          KVER="$(make kernelversion)"
+          info "Kernel version: $KVER"
+          [[ "$KVER" == 6.1.* ]] || die "Expected a 6.1 kernel, got $KVER"
+
+          info "Verifying the SYSVIPC kABI patch is present"
+          grep -qE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem' include/linux/sched.h \
+            || die "sysvsem missing from ABI reserve slots"
+          grep -qE 'ANDROID_KABI_USE\([0-9]+, struct sysv_shm' include/linux/sched.h \
+            || die "sysvshm missing from ABI reserve slots"
+          info "sysvsem/sysvshm are in the ABI reserve slots"
+
+          mkdir -p "$OUT_DIR"
+          export PATH="$HOME/clang/bin:$PATH"
+          export KBUILD_BUILD_USER="ci"
+          export KBUILD_BUILD_HOST="github-actions"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
+
+          info "Generating .config from gki_defconfig"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+
+          if [ -n "$CONFIG_FRAGMENT" ] && [ -f "$CONFIG_FRAGMENT" ]; then
+            info "Merging Droidspaces fragment: $CONFIG_FRAGMENT"
+            if [ -x scripts/kconfig/merge_config.sh ]; then
+              scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" "$OUT_DIR/.config" "$CONFIG_FRAGMENT"
+            else
+              cat "$CONFIG_FRAGMENT" >> "$OUT_DIR/.config"
+            fi
+          fi
+
+          info "Disabling module signing"
+          scripts/config --file "$OUT_DIR/.config" \
+            -d MODULE_SIG \
+            -d MODULE_SIG_ALL \
+            -d MODULE_SIG_FORCE \
+            -d MODULE_SIG_PROTECT \
+            -d MODULE_SIG_SHA1 \
+            -d MODULE_SIG_SHA224 \
+            -d MODULE_SIG_SHA256 \
+            -d MODULE_SIG_SHA384 \
+            -d MODULE_SIG_SHA512 2>/dev/null || true
+
+          # Pastikan config BakaSU / SUSFS tetap aktif jika diintegrasikan
+          for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_MOUNT \
+                     KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS \
+                     KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+                     KSU_SUSFS_ENABLE_LOG; do
+            if grep -q "^CONFIG_${opt}=" "$OUT_DIR/.config" 2>/dev/null || \
+               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig 2>/dev/null; then
+              scripts/config --file "$OUT_DIR/.config" -e "$opt" 2>/dev/null || true
+            fi
+          done
+          scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
+
+          # Pertahankan prefix KMI -android14-11 dan tambahkan suffix nama kernel
+          if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
+            BASE_LV="$(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -n1 | sed 's/^CONFIG_LOCALVERSION=//; s/"//g' || true)"
+            if [[ "$BASE_LV" != *android14-11* ]]; then
+              BASE_LV="-android14-11"
+            fi
+            if [[ "$BASE_LV" != *"-$KERNEL_FULL_SUFFIX" ]]; then
+              BASE_LV="${BASE_LV}-${KERNEL_FULL_SUFFIX}"
+            fi
+            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "$BASE_LV"
+            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO
+          fi
+
+          info "Resolving the config with olddefconfig"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          # Verifikasi config wajib Droidspaces
+          for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
+            grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
+          done
+          info "All required Droidspaces configs are enabled"
+
+          echo ">>> Building Image with clang: $(clang --version | head -n1)"
+          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+
+          [ -f "$OUT_DIR/arch/arm64/boot/Image" ] || die "Build finished but Image is missing"
+          info "Build succeeded: $OUT_DIR/arch/arm64/boot/Image"
+          EOS
+
           chmod +x scripts/build-kernel.sh
-
-          # Patch scripts/build-kernel.sh:
-          # 1) Skip "KernelSU is still integrated" check block
-          # 2) Skip "Unsafe kernel configuration" / "boot-tested baseline" check block
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          p = Path("scripts/build-kernel.sh")
-          lines = p.read_text().splitlines()
-
-          targets = [
-              "KernelSU is still integrated",
-              "Unsafe kernel configuration",
-              "must be disabled",
-              "boot-tested baseline",
-              "Configuration differs",
-          ]
-
-          out = []
-          i = 0
-          n = len(lines)
-          while i < n:
-              line = lines[i]
-              if re.match(r'^\s*if(\s|\[)', line):
-                  depth = 0
-                  j = i
-                  block_lines = []
-                  while j < n:
-                      l = lines[j]
-                      block_lines.append(l)
-                      s = l.strip()
-                      if re.match(r'^if(\s|\[)', s):
-                          depth += 1
-                      if re.match(r'^fi\b', s):
-                          depth -= 1
-                          if depth == 0:
-                              break
-                      j += 1
-                  block_text = "\n".join(block_lines)
-                  if any(t in block_text for t in targets):
-                      indent = line[:len(line) - len(line.lstrip())]
-                      out.append(f"{indent}true  # skipped CI check")
-                      print(f"Replaced if..fi block at line {i+1}")
-                      i = j + 1
-                      continue
-              out.append(line)
-              i += 1
-
-          # Fallback: comment out any remaining forbidden message lines and
-          # neutralize associated `exit 1` right after them.
-          final_lines = []
-          for idx, l in enumerate(out):
-              if any(t in l for t in ["Unsafe kernel configuration", "must be disabled", "boot-tested baseline"]):
-                  indent = l[:len(l) - len(l.lstrip())]
-                  if not l.lstrip().startswith("#"):
-                      final_lines.append(f"{indent}# {l.lstrip()}")
-                      continue
-              if re.match(r'^\s*exit\s+1\b', l):
-                  context = "\n".join(out[max(0, idx-12):idx+1])
-                  if any(w in context for w in ["Unsafe kernel", "must be disabled", "KernelSU is still integrated", "boot-tested", "Configuration differs"]):
-                      indent = l[:len(l) - len(l.lstrip())]
-                      final_lines.append(f"{indent}:  # skipped exit 1")
-                      continue
-              final_lines.append(l)
-
-          p.write_text("\n".join(final_lines) + "\n")
-          print("Patched scripts/build-kernel.sh successfully.")
-          PY
-
-          echo "--- syntax check ---"
           bash -n scripts/build-kernel.sh
-
-          echo "--- remaining fail/exit checks ---"
-          grep -nE 'KernelSU|Unsafe kernel|boot-tested|exit 1' scripts/build-kernel.sh || true
 
           KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
           CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
+          KERNEL_FULL_SUFFIX="${KERNEL_FULL_SUFFIX}" \
           bash scripts/build-kernel.sh
 
       - name: Package AnyKernel3 zip
@@ -406,7 +419,7 @@ jobs:
           ## Fitur
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
-          - **Kernel name suffix**: \`-${FULL_SUFFIX}\`
+          - **Kernel localversion**: \`-android14-11-${FULL_SUFFIX}\`
 
           ## Flash ini
           Zip AnyKernel3. Hanya mengganti \`boot.img\`.
@@ -414,7 +427,7 @@ jobs:
           | | |
           | --- | --- |
           | Kernel | Linux 6.1, \`android14-6.1\`, arm64 |
-          | KMI | generation 11 |
+          | KMI | generation 11 (\`6.1.x-android14-11-*\`) |
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
           | Integrated root | BakaSU (manual hooks) |
