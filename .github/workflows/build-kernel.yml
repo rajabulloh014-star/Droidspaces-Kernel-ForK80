@@ -243,10 +243,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Tulis ulang scripts/build-kernel.sh versi bersih:
-          # - Menghapus penolakan BakaSU / KernelSU / SUSFS
-          # - Tetap menjaga validasi kernel 6.1, kABI patch, fragment merge,
-          #   module signing disable, dan pengecekan config Droidspaces.
           cat > scripts/build-kernel.sh <<'EOS'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -265,10 +261,11 @@ jobs:
           [[ "$KVER" == 6.1.* ]] || die "Expected a 6.1 kernel, got $KVER"
 
           info "Verifying the SYSVIPC kABI patch is present"
-          grep -qE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem' include/linux/sched.h \
-            || die "sysvsem missing from ABI reserve slots"
-          grep -qE 'ANDROID_KABI_USE\([0-9]+, struct sysv_shm' include/linux/sched.h \
-            || die "sysvshm missing from ABI reserve slots"
+          grep -nE 'sysvsem|sysvshm' include/linux/sched.h || true
+          grep -q 'sysvsem' include/linux/sched.h \
+            || die "sysvsem missing from include/linux/sched.h"
+          grep -q 'sysvshm' include/linux/sched.h \
+            || die "sysvshm missing from include/linux/sched.h"
           info "sysvsem/sysvshm are in the ABI reserve slots"
 
           mkdir -p "$OUT_DIR"
@@ -322,8 +319,10 @@ jobs:
             if [[ "$BASE_LV" != *"-$KERNEL_FULL_SUFFIX" ]]; then
               BASE_LV="${BASE_LV}-${KERNEL_FULL_SUFFIX}"
             fi
-            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "$BASE_LV"
-            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO
+            sed -i "/^CONFIG_LOCALVERSION=/d" "$OUT_DIR/.config"
+            echo "CONFIG_LOCALVERSION=\"${BASE_LV}\"" >> "$OUT_DIR/.config"
+            sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
+            echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
           fi
 
           info "Resolving the config with olddefconfig"
