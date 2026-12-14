@@ -32,7 +32,7 @@ on:
         type: boolean
         default: true
       kernel_name_suffix:
-        description: 'Suffix for kernel name (e.g., BANGSAT)'
+        description: 'Suffix for kernel name (e.g., BGST)'
         required: false
         type: string
         default: 'Droidspaces'
@@ -212,7 +212,6 @@ jobs:
           cd kernel
           echo ">>> Checking and patching ksu_late_loaded..."
 
-          # 1) Pastikan deklarasi ada di ksu.h
           for h in $(find drivers/kernelsu KernelSU -name 'ksu.h' 2>/dev/null || true); do
             if ! grep -q 'ksu_late_loaded' "$h"; then
               echo ">>> Appending extern declaration to $h"
@@ -220,7 +219,6 @@ jobs:
             fi
           done
 
-          # 2) Pastikan init.c dapat melihat deklarasi (atau mendefinisikannya jika belum ada)
           INIT_C=$(find drivers/kernelsu KernelSU -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
           if [ -n "$INIT_C" ] && grep -q 'ksu_late_loaded' "$INIT_C"; then
             if ! grep -qE '(extern[[:space:]]+bool[[:space:]]+ksu_late_loaded|bool[[:space:]]+ksu_late_loaded)' "$INIT_C"; then
@@ -242,6 +240,51 @@ jobs:
           else
             echo ">>> Tidak ditemukan init.c yang menggunakan ksu_late_loaded; lewati."
           fi
+
+      - name: Fix conflicting escape_to_root_for_init signature
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          echo ">>> Fixing escape_to_root_for_init signature conflict..."
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          roots = [Path("drivers/kernelsu"), Path("KernelSU")]
+          c_files = []
+          h_files = []
+
+          for r in roots:
+              if r.exists():
+                  c_files.extend(r.rglob("app_profile.c"))
+                  h_files.extend(r.rglob("app_profile.h"))
+
+          c_ret = None
+          for cf in c_files:
+              txt = cf.read_text(errors="ignore")
+              m = re.search(r'^\s*(void|int)\s+escape_to_root_for_init\s*\(\s*void\s*\)', txt, re.M)
+              if m:
+                  c_ret = m.group(1)
+                  print(f"Found implementation in {cf}: {c_ret}")
+
+          if c_ret is None:
+              print("Implementation not found; skipping signature sync")
+          else:
+              for hf in h_files:
+                  txt = hf.read_text(errors="ignore")
+                  new_txt = re.sub(
+                      r'^\s*(void|int)\s+escape_to_root_for_init\s*\(\s*void\s*\)\s*;',
+                      f'{c_ret} escape_to_root_for_init(void);',
+                      txt,
+                      flags=re.M,
+                  )
+                  if new_txt != txt:
+                      hf.write_text(new_txt)
+                      print(f"Synced header {hf} to return type '{c_ret}'")
+                  else:
+                      print(f"Header {hf} already matches or not found")
+          PY
+          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU 2>/dev/null || true
 
       - name: Apply Droidspaces kABI patch
         run: |
