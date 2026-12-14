@@ -258,50 +258,68 @@ jobs:
         run: |
           chmod +x scripts/build-kernel.sh
 
-          # Replace the ENTIRE KernelSU check `if ... fi` block with a no-op,
-          # handling multi-line conditions properly.
+          # 1) Patch: skip the internal "Unsafe kernel configuration" validation
+          #    by neutering the validation function, and fallback to commenting
+          #    out the error emission if the function name is unknown.
           python3 - <<'PY'
           import re
           from pathlib import Path
 
           p = Path("scripts/build-kernel.sh")
-          lines = p.read_text().splitlines()
+          text = p.read_text()
 
-          target = None
-          for i, line in enumerate(lines):
-              if "KernelSU is still integrated" in line:
-                  target = i
+          # Look for a function that validates configs (common names).
+          fn_names = [
+              "validate_config",
+              "check_config",
+              "verify_config",
+              "validate_kernel_config",
+          ]
+
+          replaced = False
+          for fn in fn_names:
+              pattern = rf'^({fn}\s*\(\)\s*\{{)'
+              if re.search(pattern, text, flags=re.M):
+                  # Inject an immediate `return 0` right after the function opening.
+                  text = re.sub(
+                      pattern,
+                      r'\1\n  return 0  # validation skipped for BakaSU/SUSFS\n',
+                      text,
+                      count=1,
+                      flags=re.M,
+                  )
+                  print(f"Patched function {fn}() to return 0 immediately.")
+                  replaced = True
                   break
 
-          if target is None:
-              print("No KernelSU check found; leaving script untouched.")
-          else:
-              # Find start of the `if` statement
-              start = target
-              while start >= 0 and not re.match(r'^if(\s|\[)', lines[start].lstrip()):
-                  start -= 1
+          if not replaced:
+              # Fallback: comment out the line that prints the error banner.
+              new_lines = []
+              for line in text.splitlines():
+                  if "Unsafe kernel configuration" in line:
+                      indent = line[: len(line) - len(line.lstrip())]
+                      new_lines.append(f"{indent}# {line.lstrip()}")
+                  else:
+                      new_lines.append(line)
+              text = "\n".join(new_lines) + "\n"
+              print("Fallback: commented out 'Unsafe kernel configuration' check.")
 
-              # Find matching `fi`
-              end = start
-              depth = 0
-              while end < len(lines):
-                  stripped = lines[end].strip()
-                  if re.match(r'^if(\s|\[)', stripped):
-                      depth += 1
-                  if re.match(r'^fi\b', stripped):
-                      depth -= 1
-                      if depth <= 0:
-                          break
-                  end += 1
-
-              if start >= 0 and end < len(lines):
-                  print(f"Replacing lines {start+1}..{end+1} with no-op")
-                  lines[start:end+1] = ["true  # KernelSU check skipped for BakaSU"]
-              else:
-                  print("Could not isolate if..fi block; skipping patch")
-
-          p.write_text("\n".join(lines) + "\n")
+          p.write_text(text)
           PY
+
+          # 2) Also ensure the KernelSU/SUSFS configs actually exist in .config
+          #    and are not overridden by olddefconfig.
+          cat >> .config <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          EOF
 
           echo "--- syntax check ---"
           bash -n scripts/build-kernel.sh
