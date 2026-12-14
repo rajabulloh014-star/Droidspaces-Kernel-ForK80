@@ -174,17 +174,8 @@ jobs:
           patch -p1 --fuzz=3 < "$SUSFS_PATCH" || { echo "::error::SUSFS patch failed to apply"; exit 1; }
           echo ">>> SUSFS patch applied successfully."
 
-          KSU_PATCH=$(find /tmp/susfs4ksu/kernel_patches -type f -name '*enable_susfs_for_ksu*.patch' | head -n 1 || true)
-          KSU_DIR=""
-          for d in "$GITHUB_WORKSPACE/kernel/KernelSU" "$GITHUB_WORKSPACE/kernel/drivers/kernelsu"; do
-            [ -d "$d" ] && KSU_DIR="$d" && break
-          done
-          if [ -n "$KSU_PATCH" ] && [ -n "$KSU_DIR" ]; then
-            echo ">>> Applying KernelSU SUSFS patch to $KSU_DIR"
-            cd "$KSU_DIR"
-            patch -p1 --fuzz=3 < "$KSU_PATCH" || echo "::warning::KernelSU SUSFS patch had conflicts"
-          fi
-
+          # JANGAN terapkan 10_enable_susfs_for_ksu.patch karena BakaSU sudah punya dukungan SUSFS internal.
+          # Cukup pastikan config SUSFS diaktifkan.
           cd "$GITHUB_WORKSPACE/kernel"
           DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
