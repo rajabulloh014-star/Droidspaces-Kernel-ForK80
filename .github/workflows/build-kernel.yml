@@ -131,6 +131,7 @@ jobs:
             echo ">>> Enabling BakaSU in $file"
             sed -i '/^CONFIG_KSU=/d' "$file"
             sed -i '/^CONFIG_KSU_MANUAL_HOOK=/d' "$file"
+            sed -i '/^CONFIG_KSU_KPROBES_HOOK=/d' "$file"
             echo "CONFIG_KSU=y" >> "$file"
             echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$file"
           }
@@ -204,6 +205,43 @@ jobs:
           }
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
+
+      - name: Fix missing ksu_late_loaded declaration
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          echo ">>> Checking and patching ksu_late_loaded..."
+
+          # 1) Pastikan deklarasi ada di ksu.h
+          for h in $(find drivers/kernelsu KernelSU -name 'ksu.h' 2>/dev/null || true); do
+            if ! grep -q 'ksu_late_loaded' "$h"; then
+              echo ">>> Appending extern declaration to $h"
+              echo "extern bool ksu_late_loaded;" >> "$h"
+            fi
+          done
+
+          # 2) Pastikan init.c dapat melihat deklarasi (atau mendefinisikannya jika belum ada)
+          INIT_C=$(find drivers/kernelsu KernelSU -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
+          if [ -n "$INIT_C" ] && grep -q 'ksu_late_loaded' "$INIT_C"; then
+            if ! grep -qE '(extern[[:space:]]+bool[[:space:]]+ksu_late_loaded|bool[[:space:]]+ksu_late_loaded)' "$INIT_C"; then
+              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU 2>/dev/null; then
+                DECL="extern bool ksu_late_loaded;"
+              else
+                DECL="bool ksu_late_loaded = false;"
+              fi
+              echo ">>> Adding '$DECL' to $INIT_C"
+              LAST_INC=$(grep -n '^#include' "$INIT_C" | tail -1 | cut -d: -f1 || true)
+              if [ -n "$LAST_INC" ]; then
+                sed -i "${LAST_INC}a ${DECL}" "$INIT_C"
+              else
+                sed -i "1i ${DECL}" "$INIT_C"
+              fi
+            else
+              echo ">>> ksu_late_loaded sudah dideklarasikan di $INIT_C"
+            fi
+          else
+            echo ">>> Tidak ditemukan init.c yang menggunakan ksu_late_loaded; lewati."
+          fi
 
       - name: Apply Droidspaces kABI patch
         run: |
