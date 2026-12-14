@@ -175,7 +175,6 @@ jobs:
           echo ">>> SUSFS patch applied successfully."
 
           # JANGAN terapkan 10_enable_susfs_for_ksu.patch karena BakaSU sudah punya dukungan SUSFS internal.
-          # Cukup pastikan config SUSFS diaktifkan.
           cd "$GITHUB_WORKSPACE/kernel"
           DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
@@ -370,7 +369,6 @@ jobs:
             -d MODULE_SIG_SHA384 \
             -d MODULE_SIG_SHA512 2>/dev/null || true
 
-          # Pastikan config BakaSU / SUSFS tetap aktif jika diintegrasikan
           for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_MOUNT \
                      KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS \
                      KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
@@ -382,7 +380,6 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
-          # Pertahankan prefix KMI -android14-11 dan tambahkan suffix nama kernel
           if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
             BASE_LV="$(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -n1 | sed 's/^CONFIG_LOCALVERSION=//; s/"//g' || true)"
             if [[ "$BASE_LV" != *android14-11* ]]; then
@@ -400,7 +397,6 @@ jobs:
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          # Verifikasi config wajib Droidspaces
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
           done
@@ -471,6 +467,87 @@ jobs:
         with:
           path: dist
 
+      - name: Fetch BakaSU Manager APK (standalone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/apps
+          echo ">>> Fetching BakaSU Manager APK..."
+
+          APK=""
+          TMP=/tmp/bakasu-manager
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          # Strategy 1: nightly.link build artifact from Baka-SU/BakaSU
+          for url in \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
+            echo "Trying $url"
+            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+              unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
+              APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+              if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
+            fi
+          done
+
+          # Strategy 2: GitHub Release assets
+          if [ -z "$APK" ]; then
+            echo "Trying GitHub releases..."
+            gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
+            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+          fi
+
+          # Strategy 3: KernelSU official Manager as fallback
+          if [ -z "$APK" ]; then
+            echo "::warning::BakaSU Manager not found, using KernelSU official Manager"
+            gh release download --repo tiann/KernelSU --pattern '*Manager*.apk' --dir "$TMP" --clobber || true
+            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+          fi
+
+          [ -n "$APK" ] || { echo "::error::No Manager APK found"; exit 1; }
+          cp "$APK" dist/apps/BakaSU-Manager.apk
+          echo ">>> BakaSU Manager saved as dist/apps/BakaSU-Manager.apk"
+          ls -lh dist/apps/BakaSU-Manager.apk
+
+      - name: Fetch SUSFS Module ZIP (standalone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/modules
+          echo ">>> Fetching SUSFS Module ZIP..."
+
+          MOD=""
+          TMP=/tmp/susfs-module
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          # Strategy 1: sidex15/susfs4ksu-module (canonical SUSFS module repo)
+          for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS; do
+            echo "Trying $repo..."
+            gh release download --repo "$repo" --pattern '*.zip' --dir "$TMP" --clobber || true
+            MOD=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
+            if [ -n "$MOD" ]; then echo "Found in $repo"; break; fi
+          done
+
+          # Strategy 2: latest release tag listing
+          if [ -z "$MOD" ]; then
+            echo "Trying latest tag download..."
+            for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS; do
+              TAG=$(gh release view --repo "$repo" --json tagName --jq .tagName 2>/dev/null || true)
+              if [ -n "$TAG" ]; then
+                gh release download "$TAG" --repo "$repo" --pattern '*.zip' --dir "$TMP" --clobber || true
+                MOD=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
+                if [ -n "$MOD" ]; then echo "Found in $repo@$TAG"; break; fi
+              fi
+            done
+          fi
+
+          [ -n "$MOD" ] || { echo "::error::No SUSFS module ZIP found"; exit 1; }
+          cp "$MOD" dist/modules/SUSFS-Module.zip
+          echo ">>> SUSFS Module saved as dist/modules/SUSFS-Module.zip"
+          ls -lh dist/modules/SUSFS-Module.zip
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -481,7 +558,7 @@ jobs:
           TAG="droidspaces-6.1-zorn-${FULL_SUFFIX}"
           TAG=$(echo "$TAG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g')
 
-          echo "Artifacts:"
+          echo "Artifacts to upload:"
           find dist -type f -printf '  %p  %s bytes\n'
 
           cat >notes.md <<EOF
@@ -492,8 +569,20 @@ jobs:
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **Kernel localversion**: \`-android14-11-${FULL_SUFFIX}\`
 
-          ## Flash ini
-          Zip AnyKernel3. Hanya mengganti \`boot.img\`.
+          ## Daftar file (terpisah, unduh satu per satu)
+
+          | File | Deskripsi |
+          | --- | --- |
+          | \`AnyKernel3_zorn_droidspaces.zip\` | Kernel flashable via recovery/AnyKernel3 |
+          | \`Image\` | Kernel image mentah (arm64) |
+          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU (root manager) |
+          | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
+
+          ## Cara pasang
+          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery (TWRP/OrangeFox) atau aplikasi AnyKernel3.
+          2. Install \`BakaSU-Manager.apk\` sebagai aplikasi biasa.
+          3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
+          4. Reboot.
 
           | | |
           | --- | --- |
@@ -510,13 +599,17 @@ jobs:
             echo "Release $TAG exists, uploading with --clobber"
             gh release upload "$TAG" --repo "$REPO" --clobber \
               dist/AnyKernel3-zorn-droidspaces/*.zip \
-              dist/Image-zorn-droidspaces/Image
+              dist/Image-zorn-droidspaces/Image \
+              dist/apps/BakaSU-Manager.apk \
+              dist/modules/SUSFS-Module.zip
           else
             gh release create "$TAG" --repo "$REPO" \
               --title "Droidspaces (6.1, zorn) ${FULL_SUFFIX}" \
               --notes-file notes.md \
               dist/AnyKernel3-zorn-droidspaces/*.zip \
-              dist/Image-zorn-droidspaces/Image
+              dist/Image-zorn-droidspaces/Image \
+              dist/apps/BakaSU-Manager.apk \
+              dist/modules/SUSFS-Module.zip
           fi
 
           echo "Release URL:"
