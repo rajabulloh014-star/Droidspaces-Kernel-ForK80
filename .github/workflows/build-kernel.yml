@@ -258,28 +258,52 @@ jobs:
         run: |
           chmod +x scripts/build-kernel.sh
 
-          # Safely modify build-kernel.sh: replace the KernelSU check condition with `false`
-          # instead of deleting lines, preserving valid shell syntax.
+          # Replace the ENTIRE KernelSU check `if ... fi` block with a no-op,
+          # handling multi-line conditions properly.
           python3 - <<'PY'
+          import re
           from pathlib import Path
+
           p = Path("scripts/build-kernel.sh")
           lines = p.read_text().splitlines()
+
           target = None
           for i, line in enumerate(lines):
               if "KernelSU is still integrated" in line:
                   target = i
                   break
-          if target is not None:
-              for j in range(target, -1, -1):
-                  if lines[j].lstrip().startswith("if "):
-                      indent = lines[j][:len(lines[j]) - len(lines[j].lstrip())]
-                      lines[j] = indent + "if false; then"
-                      break
+
+          if target is None:
+              print("No KernelSU check found; leaving script untouched.")
+          else:
+              # Find start of the `if` statement
+              start = target
+              while start >= 0 and not re.match(r'^if(\s|\[)', lines[start].lstrip()):
+                  start -= 1
+
+              # Find matching `fi`
+              end = start
+              depth = 0
+              while end < len(lines):
+                  stripped = lines[end].strip()
+                  if re.match(r'^if(\s|\[)', stripped):
+                      depth += 1
+                  if re.match(r'^fi\b', stripped):
+                      depth -= 1
+                      if depth <= 0:
+                          break
+                  end += 1
+
+              if start >= 0 and end < len(lines):
+                  print(f"Replacing lines {start+1}..{end+1} with no-op")
+                  lines[start:end+1] = ["true  # KernelSU check skipped for BakaSU"]
+              else:
+                  print("Could not isolate if..fi block; skipping patch")
+
           p.write_text("\n".join(lines) + "\n")
-          print("Patched build-kernel.sh to skip KernelSU check")
           PY
 
-          # Validate the script syntax before running it.
+          echo "--- syntax check ---"
           bash -n scripts/build-kernel.sh
 
           KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
