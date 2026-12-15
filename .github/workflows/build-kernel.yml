@@ -95,22 +95,6 @@ jobs:
           echo "Kernel version: $(make kernelversion)"
           make kernelversion | grep -q '^6\.1\.' || { echo "::error::Expected a 6.1 kernel"; exit 1; }
 
-      - name: Apply K80 kernel changes patch
-        run: |
-          cd kernel
-          PATCH_FILE="$GITHUB_WORKSPACE/patch/0001-k80-kernel-changes.patch"
-          if [ -f "$PATCH_FILE" ]; then
-            echo ">>> Applying 0001-k80-kernel-changes.patch..."
-            git config user.email "ci@localhost"
-            git config user.name "CI"
-            git apply --whitespace=nowarn "$PATCH_FILE" \
-              || patch -p1 --fuzz=3 --forward < "$PATCH_FILE" \
-              || echo "::warning::0001-k80-kernel-changes.patch had conflicts or was partially applied"
-            echo ">>> Patch step finished."
-          else
-            echo "::warning::Patch file $PATCH_FILE not found; skipping."
-          fi
-
       - name: Clean existing KernelSU before BakaSU
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -128,6 +112,7 @@ jobs:
           echo ">>> Integrating BakaSU..."
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
 
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
           ZORN_CFG="$GITHUB_WORKSPACE/configs/zorn_GKI.config"
 
@@ -141,9 +126,9 @@ jobs:
             echo "CONFIG_KSU=y" >> "$file"
             echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$file"
           }
-          apply_config "$FRAGMENT"
-          apply_config "$ZORN_CFG"
-          [ -f "arch/arm64/configs/vendor/zorn_GKI.config" ] && apply_config "arch/arm64/configs/vendor/zorn_GKI.config"
+          [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
+          [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
+          [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
 
       - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
@@ -171,7 +156,6 @@ jobs:
             echo "# CONFIG_KSU_SUSFS_SUS_SU is not set" >> "$file"
           }
 
-          # Clone susfs4ksu dulu untuk mendapatkan file header & fs pendukung
           echo ">>> Cloning susfs4ksu..."
           rm -rf /tmp/susfs4ksu
           CLONED=0
@@ -189,7 +173,6 @@ jobs:
             exit 1
           fi
 
-          # Selalu salin file header & fs SUSFS (termasuk susfs_def.h)
           echo ">>> Copying SUSFS headers and fs files..."
           if [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ]; then
             cp -v /tmp/susfs4ksu/kernel_patches/include/linux/*.h include/linux/ 2>/dev/null || true
@@ -198,17 +181,14 @@ jobs:
             cp -v /tmp/susfs4ksu/kernel_patches/fs/*.c fs/ 2>/dev/null || true
           fi
 
-          # Pastikan susfs_def.h ada
           if [ ! -f include/linux/susfs_def.h ]; then
-            echo "::error::include/linux/susfs_def.h masih belum ada setelah copy"
+            echo "::error::include/linux/susfs_def.h still missing after copy"
             exit 1
           fi
 
-          # Terapkan patch kernel SUSFS hanya jika belum ada indikasi SUSFS di kernel
           if [ -f fs/susfs.c ] || grep -q "susfs_is_current_ksu_domain" fs/*.c include/linux/*.h 2>/dev/null; then
-            echo ">>> SUSFS kernel-side sudah ada di source tree; lewati patch kernel SUSFS."
+            echo ">>> SUSFS kernel-side already present; skipping kernel patch apply."
           else
-            KERNEL_COMMON="."
             SUSFS_PATCH=$(find /tmp/susfs4ksu/kernel_patches -maxdepth 2 -type f \
               \( -name '*android14-6.1*.patch' -o -name '50_add_susfs_in_kernel.patch' \) \
               | sort | head -n 1 || true)
@@ -224,10 +204,10 @@ jobs:
             echo ">>> SUSFS kernel patch applied successfully."
           fi
 
-          # Pastikan config SUSFS aktif
-          apply_susfs_config "$FRAGMENT"
-          apply_susfs_config "$ZORN_CFG"
-          [ -f "arch/arm64/configs/vendor/zorn_GKI.config" ] && apply_susfs_config "arch/arm64/configs/vendor/zorn_GKI.config"
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
+          [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
+          [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
+          [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
 
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
@@ -315,7 +295,9 @@ jobs:
           git config user.email "ci@localhost"
           git config user.name "CI"
           python3 "$GITHUB_WORKSPACE/scripts/fix-tree.py" "$PWD"
-          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' include/linux/sched.h
+          echo "--- resulting task_struct ABI region ---"
+          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' \
+            include/linux/sched.h
 
       - name: Optionally drop GKI protected exports
         if: ${{ inputs.remove_protected_exports }}
@@ -376,10 +358,8 @@ jobs:
           info "Generating .config from $MAKE_DEFCONFIG"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 "$MAKE_DEFCONFIG"
 
+          # Merge fragments: configs/zorn_GKI.config dulu, lalu droidspaces-gki.config
           FRAGMENTS=()
-          if [ -f "$KERNEL_ROOT/arch/arm64/configs/vendor/zorn_GKI.config" ]; then
-            FRAGMENTS+=("$KERNEL_ROOT/arch/arm64/configs/vendor/zorn_GKI.config")
-          fi
           if [ -n "$ZORN_CONFIG" ] && [ -f "$ZORN_CONFIG" ]; then
             FRAGMENTS+=("$ZORN_CONFIG")
           fi
@@ -434,12 +414,33 @@ jobs:
           chmod +x scripts/build-kernel.sh
           bash -n scripts/build-kernel.sh
 
+          set +e
           KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
           CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
           ZORN_CONFIG="$ZORN_CONFIG" \
-          bash scripts/build-kernel.sh
+          bash scripts/build-kernel.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "=========================================="
+            echo ">>> RINGKASAN ERROR DARI build.log:"
+            echo "=========================================="
+            grep -nE 'error:|fatal error:|undefined reference|No rule to make target|modpost:|ld\.lld: error:|Error [0-9]' \
+              "$GITHUB_WORKSPACE/build.log" | tail -n 120 || true
+            exit "$BUILD_RC"
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-zorn
+          path: build.log
+          if-no-files-found: warn
 
       - name: Package AnyKernel3 zip
+        if: success()
         env:
           IMAGE: ${{ github.workspace }}/kernel/out/arch/arm64/boot/Image
           OUT_ZIP: ${{ github.workspace }}/out/AnyKernel3_zorn_droidspaces.zip
@@ -451,6 +452,7 @@ jobs:
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Image-zorn-droidspaces
@@ -458,6 +460,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload AnyKernel3 zip
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: AnyKernel3-zorn-droidspaces
@@ -470,6 +473,7 @@ jobs:
         with:
           name: kernel-config-zorn
           path: kernel/out/.config
+          include-hidden-files: true
           if-no-files-found: warn
 
   release:
@@ -565,7 +569,6 @@ jobs:
           ## Features
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
-          - **K80 patch**: \`patch/0001-k80-kernel-changes.patch\`
           - **Device config**: \`configs/zorn_GKI.config\`
 
           ## Daftar file (terpisah, unduh satu per satu)
