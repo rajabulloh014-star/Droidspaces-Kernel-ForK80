@@ -285,7 +285,7 @@ jobs:
           ls android/abi_gki_protected_exports_* 2>/dev/null || true
           rm -fv android/abi_gki_protected_exports_*
 
-      - name: Set custom kernel name (BGST only, no date, no android14-11)
+      - name: Set custom kernel name (BGST only, clean)
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/out"
@@ -297,7 +297,7 @@ jobs:
           echo "${FULL_SUFFIX}" > "$GITHUB_WORKSPACE/out/kernel_suffix.txt"
 
           cd kernel
-          # Hapus file localversion* yang menyebabkan '-nbkernel'
+          # Hapus semua file localversion* yang menyebabkan -nbkernel
           rm -f localversion* 2>/dev/null || true
 
       - name: Build kernel
@@ -321,8 +321,9 @@ jobs:
 
           cd "$KERNEL_ROOT"
 
-          # Hapus file localversion* agar '-nbkernel' tidak ikut terbaca
+          # Bersihkan sisa -nbkernel
           rm -f localversion* 2>/dev/null || true
+          rm -f "$OUT_DIR"/localversion* 2>/dev/null || true
 
           KVER="$(make kernelversion)"
           info "Kernel version: $KVER"
@@ -341,9 +342,17 @@ jobs:
           export KBUILD_BUILD_USER="ci"
           export KBUILD_BUILD_HOST="github-actions"
           export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
+          export LOCALVERSION=""
+
+          # Netralkan scripts/setlocalversion agar tidak menambah -nbkernel atau '+'
+          cat > scripts/setlocalversion <<'SLV'
+          #!/bin/sh
+          echo ""
+          SLV
+          chmod +x scripts/setlocalversion
 
           info "Generating .config from gki_defconfig"
-          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= gki_defconfig
 
           if [ -n "$CONFIG_FRAGMENT" ] && [ -f "$CONFIG_FRAGMENT" ]; then
             info "Merging Droidspaces fragment: $CONFIG_FRAGMENT"
@@ -377,24 +386,15 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
-          # Set nama kernel menjadi '-BGST' saja (tanpa android14-11, tanpa tanggal, tanpa +-nbkernel)
-          if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
-            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
-            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "-${KERNEL_FULL_SUFFIX}"
-            sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
-            echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
-          fi
+          # Kosongkan LOCALVERSION di .config — nanti diisi lewat make
+          scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
+          sed -i "/^CONFIG_LOCALVERSION=/d" "$OUT_DIR/.config"
+          echo 'CONFIG_LOCALVERSION=""' >> "$OUT_DIR/.config"
+          sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
+          echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
 
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-
-          # Pastikan ulang setelah olddefconfig
-          if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
-            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
-            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "-${KERNEL_FULL_SUFFIX}"
-            sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
-            echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
-          fi
 
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
@@ -402,9 +402,9 @@ jobs:
           info "All required Droidspaces configs are enabled"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
+          # LOCALVERSION hanya di-set di sini (sekali saja)
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="-${KERNEL_FULL_SUFFIX:-BGST}" \
-            LOCALVERSION_AUTO= \
             Image
 
           [ -f "$OUT_DIR/arch/arm64/boot/Image" ] || die "Build finished but Image is missing"
@@ -481,7 +481,6 @@ jobs:
           TMP=/tmp/bakasu-manager
           rm -rf "$TMP"; mkdir -p "$TMP"
 
-          # Strategy 1: nightly.link official build artifact
           for url in \
             "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
             "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
@@ -493,13 +492,11 @@ jobs:
             fi
           done
 
-          # Strategy 2: GitHub Releases of Baka-SU/BakaSU
           if [ -z "$APK" ]; then
             gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
             APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
           fi
 
-          # Strategy 3: KernelSU official Manager (100% compatible with BakaSU)
           if [ -z "$APK" ]; then
             echo "::warning::BakaSU Manager not found, using KernelSU Official Manager (compatible)"
             gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
