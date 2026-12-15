@@ -183,17 +183,17 @@ jobs:
           fi
           echo ">>> Found SUSFS kernel patch: $SUSFS_PATCH"
 
-          # Cek apakah fs/Makefile sudah punya susfs.o
-          if ! grep -q "susfs.o" fs/Makefile 2>/dev/null; then
+          # Deteksi benar: cek fs/Makefile sudah punya susfs.o atau belum.
+          if grep -q "susfs.o" fs/Makefile 2>/dev/null; then
+            echo ">>> fs/Makefile already contains susfs.o; skipping kernel patch apply."
+          else
             echo ">>> Applying SUSFS kernel patch..."
             patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH" || {
-              echo "::warning::SUSFS patch had rejected hunks, will rely on manual fallback"
+              echo "::warning::SUSFS patch had rejected hunks; will rely on manual fallback"
             }
-          else
-            echo ">>> fs/Makefile already contains susfs.o; skipping kernel patch apply."
           fi
 
-          echo ">>> Ensuring SUSFS headers and fs files exist..."
+          echo ">>> Copying missing SUSFS headers/fs files from susfs4ksu..."
           if [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ]; then
             for f in /tmp/susfs4ksu/kernel_patches/include/linux/*.h; do
               [ -f "$f" ] || continue
