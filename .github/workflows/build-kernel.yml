@@ -183,7 +183,6 @@ jobs:
           fi
           echo ">>> Found SUSFS kernel patch: $SUSFS_PATCH"
 
-          # Deteksi benar: cek fs/Makefile sudah punya susfs.o atau belum.
           if grep -q "susfs.o" fs/Makefile 2>/dev/null; then
             echo ">>> fs/Makefile already contains susfs.o; skipping kernel patch apply."
           else
@@ -220,12 +219,7 @@ jobs:
 
           if [ -f fs/susfs.c ] && ! grep -q "config KSU_SUSFS" fs/Kconfig; then
             echo ">>> Fallback: adding KSU_SUSFS to fs/Kconfig"
-            cat >> fs/Kconfig <<'EOF'
-
-config KSU_SUSFS
-	bool "KernelSU SUSFS support"
-	default y
-EOF
+            printf '\nconfig KSU_SUSFS\n\tbool "KernelSU SUSFS support"\n\tdefault y\n' >> fs/Kconfig
           fi
 
           if [ ! -f include/linux/susfs_def.h ]; then
@@ -371,7 +365,6 @@ EOF
               decl_block = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + "\n".join(decls) + "\n#endif\n"
               return text[:insert_at] + decl_block + text[insert_at:]
 
-          # fs/open.c -> ksu_handle_faccessat
           p = Path("fs/open.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_faccessat" not in text:
@@ -393,7 +386,6 @@ EOF
           else:
               print("ksu_handle_faccessat already present in fs/open.c")
 
-          # fs/read_write.c -> ksu_handle_sys_read
           p = Path("fs/read_write.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_sys_read" not in text:
@@ -412,7 +404,6 @@ EOF
           else:
               print("ksu_handle_sys_read already present in fs/read_write.c")
 
-          # fs/stat.c -> ksu_handle_vfs_fstat & ksu_handle_stat
           p = Path("fs/stat.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_vfs_fstat" not in text or "ksu_handle_stat" not in text:
@@ -442,7 +433,6 @@ EOF
           else:
               print("ksu_handle_vfs_fstat and ksu_handle_stat already present in fs/stat.c")
 
-          # kernel/reboot.c -> ksu_handle_sys_reboot
           p = Path("kernel/reboot.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_sys_reboot" not in text:
@@ -459,7 +449,6 @@ EOF
           else:
               print("ksu_handle_sys_reboot already present in kernel/reboot.c")
 
-          # drivers/input/input.c -> ksu_handle_input_handle_event
           p = Path("drivers/input/input.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_input_handle_event" not in text:
