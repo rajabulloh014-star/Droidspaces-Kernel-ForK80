@@ -243,8 +243,8 @@ jobs:
           p = Path("kernel/sys.c")
           text = p.read_text(errors="ignore")
 
-          if "ksu_handle_setresuid" in text:
-              print("ksu_handle_setresuid already present in kernel/sys.c")
+          if "ksu_handle_setresuid(ruid" in text:
+              print("ksu_handle_setresuid already complete in kernel/sys.c")
           else:
               block = (
                   "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
@@ -254,30 +254,22 @@ jobs:
                   "\t}\n"
                   "#endif\n"
               )
-
-              m = re.search(
-                  r'(SYSCALL_DEFINE3\(setresuid\s*,[^\)]*\)\s*\n\{)',
-                  text,
-              )
+              m = re.search(r'(SYSCALL_DEFINE3\(setresuid\s*,[^\)]*\)\s*\n\{)', text)
               if m:
                   text = text[:m.end()] + block + text[m.end():]
                   print("Patched SYSCALL_DEFINE3(setresuid) in kernel/sys.c")
               else:
-                  m2 = re.search(
-                      r'(long\s+__sys_setresuid\s*\([^\)]*\)\s*\n\{)',
-                      text,
-                  )
+                  m2 = re.search(r'(long\s+__sys_setresuid\s*\([^\)]*\)\s*\n\{)', text)
                   if m2:
                       text = text[:m2.end()] + block + text[m2.end():]
                       print("Patched __sys_setresuid in kernel/sys.c")
                   else:
                       print("ERROR: cannot locate setresuid function in kernel/sys.c")
                       raise SystemExit(1)
-
               p.write_text(text)
 
           final = p.read_text(errors="ignore")
-          if "ksu_handle_setresuid" not in final:
+          if "ksu_handle_setresuid(ruid" not in final:
               print("ERROR: ksu_handle_setresuid still missing")
               raise SystemExit(1)
           print("Verified ksu_handle_setresuid in kernel/sys.c")
@@ -295,57 +287,58 @@ jobs:
           p = Path("fs/exec.c")
           text = p.read_text(errors="ignore")
 
-          if "ksu_handle_execveat" in text:
-              print("ksu_handle_execveat already present in fs/exec.c")
+          # Precise pattern checks (bukan substring)
+          have_execveat_call = "ksu_handle_execveat(&fd" in text
+          have_post_call = "ksu_handle_post_execveat(&fd" in text
+          have_execveat_extern = "extern int ksu_handle_execveat(" in text
+          have_post_extern = "extern int ksu_handle_post_execveat(" in text
+
+          modified = False
+
+          if not (have_execveat_call and have_post_call):
+              if not (have_execveat_extern and have_post_extern):
+                  m = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find do_execveat_common definition")
+                      raise SystemExit(1)
+                  decl = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  if not have_execveat_extern:
+                      decl += "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
+                  if not have_post_extern:
+                      decl += "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);\n"
+                  decl += "#endif\n"
+                  text = text[:m.start()] + decl + text[m.start():]
+                  modified = True
+
+              if not have_execveat_call:
+                  m2 = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{.*?int retval;)', text, re.DOTALL)
+                  if not m2:
+                      print("ERROR: cannot find int retval; in do_execveat_common")
+                      raise SystemExit(1)
+                  hook_call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n"
+                  text = text[:m2.end()] + hook_call + text[m2.end():]
+                  modified = True
+
+              if not have_post_call:
+                  m3 = re.search(r'(out_ret:\s*\n)(.*?)(putname\(filename\);)', text, re.DOTALL)
+                  if not m3:
+                      print("ERROR: cannot find out_ret/putname block")
+                      raise SystemExit(1)
+                  hook_call2 = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n"
+                  text = text[:m3.start(3)] + hook_call2 + text[m3.start(3):]
+                  modified = True
+
+              if modified:
+                  p.write_text(text)
+                  print("Patched fs/exec.c (execveat hooks)")
           else:
-              m = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{)', text)
-              if not m:
-                  print("ERROR: cannot find do_execveat_common definition")
-                  raise SystemExit(1)
-
-              decl = (
-                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
-                  "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);\n"
-                  "#endif\n"
-              )
-              text = text[:m.start()] + decl + text[m.start():]
-
-              m2 = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{.*?int retval;)', text, re.DOTALL)
-              if m2 and "ksu_handle_execveat(&fd" not in text:
-                  insert_pos = m2.end()
-                  hook_call = (
-                      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-                      "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
-                      "#endif\n"
-                  )
-                  text = text[:insert_pos] + hook_call + text[insert_pos:]
-                  print("Inserted ksu_handle_execveat call")
-              else:
-                  print("ERROR: cannot find int retval; in do_execveat_common or hook already present")
-                  raise SystemExit(1)
-
-              m3 = re.search(r'(out_ret:\s*\n)(.*?)(putname\(filename\);)', text, re.DOTALL)
-              if m3 and "ksu_handle_post_execveat(&fd" not in text:
-                  insert_pos = m3.start(3)
-                  hook_call2 = (
-                      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-                      "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
-                      "#endif\n"
-                  )
-                  text = text[:insert_pos] + hook_call2 + text[insert_pos:]
-                  print("Inserted ksu_handle_post_execveat call")
-              else:
-                  print("ERROR: cannot find out_ret/putname block or hook already present")
-                  raise SystemExit(1)
-
-              p.write_text(text)
+              print("execveat hooks already complete in fs/exec.c")
 
           final = p.read_text(errors="ignore")
           if "ksu_handle_execveat(&fd" not in final or "ksu_handle_post_execveat(&fd" not in final:
-              print("ERROR: execveat hooks still missing")
+              print("ERROR: execveat hooks still missing after patch")
               raise SystemExit(1)
-          print("Verified ksu_handle_execveat and ksu_handle_post_execveat in fs/exec.c")
+          print("Verified execveat hooks in fs/exec.c")
           PY
           grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
 
@@ -365,11 +358,15 @@ jobs:
               decl_block = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + "\n".join(decls) + "\n#endif\n"
               return text[:insert_at] + decl_block + text[insert_at:]
 
+          # faccessat (precise: pakai &dfd)
           p = Path("fs/open.c")
           text = p.read_text(errors="ignore")
-          if "ksu_handle_faccessat" not in text:
-              decls = ["extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);"]
-              text = add_decl_after_includes(text, decls)
+          if "ksu_handle_faccessat(&dfd" in text:
+              print("ksu_handle_faccessat hook already present in fs/open.c")
+          else:
+              if "extern int ksu_handle_faccessat(" not in text:
+                  decls = ["extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);"]
+                  text = add_decl_after_includes(text, decls)
               m = re.search(r'(static long do_faccessat\s*\([^\)]*\)\s*\n\{)', text)
               if m:
                   call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n"
@@ -383,14 +380,16 @@ jobs:
                   text = text[:m.end()] + call + text[m.end():]
               p.write_text(text)
               print("Patched fs/open.c (faccessat)")
-          else:
-              print("ksu_handle_faccessat already present in fs/open.c")
 
+          # sys_read
           p = Path("fs/read_write.c")
           text = p.read_text(errors="ignore")
-          if "ksu_handle_sys_read" not in text:
-              decls = ["extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);"]
-              text = add_decl_after_includes(text, decls)
+          if "ksu_handle_sys_read(fd" in text:
+              print("ksu_handle_sys_read hook already present in fs/read_write.c")
+          else:
+              if "extern int ksu_handle_sys_read(" not in text:
+                  decls = ["extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);"]
+                  text = add_decl_after_includes(text, decls)
               m = re.search(r'(ssize_t ksys_read\s*\([^\)]*\)\s*\n\{)', text)
               if not m:
                   m = re.search(r'(SYSCALL_DEFINE3\(read\s*,[^\)]*\)\s*\n\{)', text)
@@ -401,43 +400,53 @@ jobs:
               text = text[:m.end()] + call + text[m.end():]
               p.write_text(text)
               print("Patched fs/read_write.c (sys_read)")
-          else:
-              print("ksu_handle_sys_read already present in fs/read_write.c")
 
+          # vfs_fstat + stat
           p = Path("fs/stat.c")
           text = p.read_text(errors="ignore")
-          if "ksu_handle_vfs_fstat" not in text or "ksu_handle_stat" not in text:
-              decls = [
-                  "extern int ksu_handle_vfs_fstat(int fd, struct kstat *stat);",
-                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);"
-              ]
-              text = add_decl_after_includes(text, decls)
-              if "ksu_handle_vfs_fstat" not in text:
-                  m = re.search(r'(int vfs_fstat\s*\([^\)]*\)\s*\n\{)', text)
-                  if not m:
-                      print("ERROR: cannot find vfs_fstat in fs/stat.c")
-                      raise SystemExit(1)
-                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_fstat(fd, stat);\n#endif\n"
-                  text = text[:m.end()] + call + text[m.end():]
-              if "ksu_handle_stat" not in text:
-                  m = re.search(r'(static int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
-                  if not m:
-                      m = re.search(r'(int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
-                  if not m:
-                      print("ERROR: cannot find vfs_statx in fs/stat.c")
-                      raise SystemExit(1)
-                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
-                  text = text[:m.end()] + call + text[m.end():]
-              p.write_text(text)
-              print("Patched fs/stat.c (vfs_fstat, stat)")
+          did_write = False
+          if "ksu_handle_vfs_fstat(fd" not in text:
+              if "extern int ksu_handle_vfs_fstat(" not in text:
+                  text = add_decl_after_includes(text, ["extern int ksu_handle_vfs_fstat(int fd, struct kstat *stat);"])
+              m = re.search(r'(int vfs_fstat\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find vfs_fstat in fs/stat.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_fstat(fd, stat);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              did_write = True
+              print("Patched fs/stat.c (vfs_fstat)")
           else:
-              print("ksu_handle_vfs_fstat and ksu_handle_stat already present in fs/stat.c")
+              print("ksu_handle_vfs_fstat hook already present in fs/stat.c")
 
+          if "ksu_handle_stat(&dfd" not in text:
+              if "extern int ksu_handle_stat(" not in text:
+                  text = add_decl_after_includes(text, ["extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);"])
+              m = re.search(r'(static int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  m = re.search(r'(int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find vfs_statx in fs/stat.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              did_write = True
+              print("Patched fs/stat.c (stat)")
+          else:
+              print("ksu_handle_stat hook already present in fs/stat.c")
+
+          if did_write:
+              p.write_text(text)
+
+          # sys_reboot
           p = Path("kernel/reboot.c")
           text = p.read_text(errors="ignore")
-          if "ksu_handle_sys_reboot" not in text:
-              decls = ["extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);"]
-              text = add_decl_after_includes(text, decls)
+          if "ksu_handle_sys_reboot(magic1" in text:
+              print("ksu_handle_sys_reboot hook already present in kernel/reboot.c")
+          else:
+              if "extern int ksu_handle_sys_reboot(" not in text:
+                  decls = ["extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);"]
+                  text = add_decl_after_includes(text, decls)
               m = re.search(r'(SYSCALL_DEFINE4\(reboot\s*,[^\)]*\)\s*\n\{)', text)
               if not m:
                   print("ERROR: cannot find reboot syscall in kernel/reboot.c")
@@ -446,14 +455,16 @@ jobs:
               text = text[:m.end()] + call + text[m.end():]
               p.write_text(text)
               print("Patched kernel/reboot.c (sys_reboot)")
-          else:
-              print("ksu_handle_sys_reboot already present in kernel/reboot.c")
 
+          # input_handle_event
           p = Path("drivers/input/input.c")
           text = p.read_text(errors="ignore")
-          if "ksu_handle_input_handle_event" not in text:
-              decls = ["extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);"]
-              text = add_decl_after_includes(text, decls)
+          if "ksu_handle_input_handle_event(&type" in text:
+              print("ksu_handle_input_handle_event hook already present in drivers/input/input.c")
+          else:
+              if "extern int ksu_handle_input_handle_event(" not in text:
+                  decls = ["extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);"]
+                  text = add_decl_after_includes(text, decls)
               m = re.search(r'(static void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
               if not m:
                   m = re.search(r'(void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
@@ -464,10 +475,8 @@ jobs:
               text = text[:m.end()] + call + text[m.end():]
               p.write_text(text)
               print("Patched drivers/input/input.c (input_handle_event)")
-          else:
-              print("ksu_handle_input_handle_event already present in drivers/input/input.c")
 
-          print("All remaining manual KSU hooks patched successfully.")
+          print("All remaining manual KSU hooks processed.")
           PY
 
       - name: Fix missing ksu_late_loaded declaration
