@@ -326,7 +326,7 @@ jobs:
           PY
           grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
 
-      - name: Add manual ksu_handle_faccessat hook
+      - name: Add remaining manual KSU hooks
         if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
@@ -334,49 +334,124 @@ jobs:
           import re
           from pathlib import Path
 
+          def add_decl_after_includes(text, decls):
+              if not decls:
+                  return text
+              # find last #include line
+              matches = list(re.finditer(r'^#include\s+.*$', text, re.M))
+              insert_at = matches[-1].end() if matches else 0
+              decl_block = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + "\n".join(decls) + "\n#endif\n"
+              return text[:insert_at] + decl_block + text[insert_at:]
+
+          # 1) fs/open.c -> ksu_handle_faccessat
           p = Path("fs/open.c")
           text = p.read_text(errors="ignore")
-
-          if "ksu_handle_faccessat" in text:
-              print("ksu_handle_faccessat already present in fs/open.c")
-          else:
-              decl = (
-                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n"
-                  "#endif\n"
-              )
-              # Tambahkan deklarasi extern di atas SYSCALL_DEFINE3(faccessat, ...)
-              m = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{)', text)
-              if not m:
-                  print("ERROR: cannot find SYSCALL_DEFINE3(faccessat) in fs/open.c")
-                  raise SystemExit(1)
-
-              text = text[:m.start()] + decl + text[m.start():]
-
-              # Sisipkan pemanggilan hook di dalam fungsi
-              m2 = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{.*?int res;)', text, re.DOTALL)
-              if not m2:
-                  print("ERROR: cannot find 'int res;' inside faccessat")
-                  raise SystemExit(1)
-
-              insert_pos = m2.end()
-              hook_call = (
-                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
-                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
-                  "#endif\n"
-              )
-              text = text[:insert_pos] + hook_call + text[insert_pos:]
-              print("Inserted ksu_handle_faccessat call")
-
+          if "ksu_handle_faccessat" not in text:
+              decls = ["extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(static long do_faccessat\s*\([^\)]*\)\s*\n\{)', text)
+              if m:
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              else:
+                  m = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find faccessat function in fs/open.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
               p.write_text(text)
+              print("Patched fs/open.c (faccessat)")
+          else:
+              print("ksu_handle_faccessat already present in fs/open.c")
 
-          final = p.read_text(errors="ignore")
-          if "ksu_handle_faccessat(&dfd" not in final:
-              print("ERROR: ksu_handle_faccessat hook still missing")
-              raise SystemExit(1)
-          print("Verified ksu_handle_faccessat in fs/open.c")
+          # 2) fs/read_write.c -> ksu_handle_sys_read
+          p = Path("fs/read_write.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_sys_read" not in text:
+              decls = ["extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(ssize_t ksys_read\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  m = re.search(r'(SYSCALL_DEFINE3\(read\s*,[^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find read function in fs/read_write.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched fs/read_write.c (sys_read)")
+          else:
+              print("ksu_handle_sys_read already present in fs/read_write.c")
+
+          # 3) fs/stat.c -> ksu_handle_vfs_fstat & ksu_handle_stat
+          p = Path("fs/stat.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_vfs_fstat" not in text or "ksu_handle_stat" not in text:
+              decls = [
+                  "extern int ksu_handle_vfs_fstat(int fd, struct kstat *stat);",
+                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);"
+              ]
+              text = add_decl_after_includes(text, decls)
+              if "ksu_handle_vfs_fstat" not in text:
+                  m = re.search(r'(int vfs_fstat\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find vfs_fstat in fs/stat.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_fstat(fd, stat);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              if "ksu_handle_stat" not in text:
+                  m = re.search(r'(static int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      m = re.search(r'(int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find vfs_statx in fs/stat.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched fs/stat.c (vfs_fstat, stat)")
+          else:
+              print("ksu_handle_vfs_fstat and ksu_handle_stat already present in fs/stat.c")
+
+          # 4) kernel/reboot.c -> ksu_handle_sys_reboot
+          p = Path("kernel/reboot.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_sys_reboot" not in text:
+              decls = ["extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(SYSCALL_DEFINE4\(reboot\s*,[^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find reboot syscall in kernel/reboot.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched kernel/reboot.c (sys_reboot)")
+          else:
+              print("ksu_handle_sys_reboot already present in kernel/reboot.c")
+
+          # 5) drivers/input/input.c -> ksu_handle_input_handle_event
+          p = Path("drivers/input/input.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_input_handle_event" not in text:
+              decls = ["extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(static void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  m = re.search(r'(void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find input_handle_event in drivers/input/input.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched drivers/input/input.c (input_handle_event)")
+          else:
+              print("ksu_handle_input_handle_event already present in drivers/input/input.c")
+
+          print("All remaining manual KSU hooks patched successfully.")
           PY
-          grep -n "ksu_handle_faccessat" fs/open.c
 
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
