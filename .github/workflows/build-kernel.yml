@@ -1,9 +1,5 @@
 name: Build Droidspaces kernel
 
-# Builds an arm64 GKI Image for zorn (Redmi K80 / POCO F7 Pro) with the
-# Droidspaces kABI patch, K80 kernel changes, BakaSU, and SUSFS, and packages
-# it as a flashable AnyKernel3 zip.
-
 on:
   workflow_dispatch:
     inputs:
@@ -16,7 +12,7 @@ on:
         required: false
         default: cnb
       remove_protected_exports:
-        description: Remove the GKI protected-exports list (only if vendor modules fail with EACCES)
+        description: Remove the GKI protected-exports list
         required: false
         type: boolean
         default: false
@@ -26,12 +22,12 @@ on:
         type: boolean
         default: true
       enable_bakasu:
-        description: Enable BakaSU (KernelSU variant)
+        description: 'Enable BakaSU (KernelSU variant)'
         required: false
         type: boolean
         default: true
       enable_susfs:
-        description: Enable SUSFS (Root hiding)
+        description: 'Enable SUSFS (Root hiding)'
         required: false
         type: boolean
         default: true
@@ -45,7 +41,7 @@ jobs:
     timeout-minutes: 150
 
     env:
-      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650.git' }}
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650' }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch || 'cnb' }}
       DEVICE_CODENAME: zorn
       CLANG_VERSION: r487747c
@@ -69,10 +65,7 @@ jobs:
             zip unzip cpio rsync kmod perl python3 python-is-python3 \
             libssl-dev libelf-dev libncurses-dev zlib1g-dev libyaml-dev \
             lz4 zstd device-tree-compiler dwarves
-          pahole --version || {
-            echo "::error::pahole is missing; BTF generation will fail"
-            exit 1
-          }
+          pahole --version || { echo "::error::pahole is missing"; exit 1; }
 
       - name: Fetch clang toolchain
         run: |
@@ -87,19 +80,11 @@ jobs:
             echo "  not available on $ref"
             rm -f clang.tar.gz
           done
-
-          [ -f clang.tar.gz ] || {
-            echo "::error::Could not download clang-${CLANG_VERSION} from any known ref"
-            exit 1
-          }
-
+          [ -f clang.tar.gz ] || { echo "::error::Could not download clang"; exit 1; }
           mkdir -p "$HOME/clang"
           tar -xzf clang.tar.gz -C "$HOME/clang"
           rm -f clang.tar.gz
-          [ -x "$HOME/clang/bin/clang" ] || {
-            echo "::error::clang-${CLANG_VERSION} archive is empty or not executable"
-            exit 1
-          }
+          [ -x "$HOME/clang/bin/clang" ] || { echo "::error::clang archive empty"; exit 1; }
           "$HOME/clang/bin/clang" --version
           echo "$HOME/clang/bin" >>"$GITHUB_PATH"
 
@@ -108,14 +93,8 @@ jobs:
           git clone --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
           cd kernel
           echo "Kernel version: $(make kernelversion)"
-          make kernelversion | grep -q '^6\.1\.' || {
-            echo "::error::Expected a 6.1 kernel, got $(make kernelversion)"
-            exit 1
-          }
+          make kernelversion | grep -q '^6\.1\.' || { echo "::error::Expected a 6.1 kernel"; exit 1; }
 
-      # ──────────────────────────────────────────────────────────────
-      # Terapkan patch K80 (0001-k80-kernel-changes.patch)
-      # ──────────────────────────────────────────────────────────────
       - name: Apply K80 kernel changes patch
         run: |
           cd kernel
@@ -132,9 +111,6 @@ jobs:
             echo "::warning::Patch file $PATCH_FILE not found; skipping."
           fi
 
-      # ──────────────────────────────────────────────────────────────
-      # BakaSU: bersihkan KernelSU lama, lalu pasang BakaSU
-      # ──────────────────────────────────────────────────────────────
       - name: Clean existing KernelSU before BakaSU
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -169,9 +145,6 @@ jobs:
           apply_config "$ZORN_CFG"
           [ -f "arch/arm64/configs/vendor/zorn_GKI.config" ] && apply_config "arch/arm64/configs/vendor/zorn_GKI.config"
 
-      # ──────────────────────────────────────────────────────────────
-      # SUSFS kernel-side patch (tanpa patch KSU/BakaSU userspace)
-      # ──────────────────────────────────────────────────────────────
       - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
         run: |
@@ -198,60 +171,64 @@ jobs:
             echo "# CONFIG_KSU_SUSFS_SUS_SU is not set" >> "$file"
           }
 
-          # Cek apakah SUSFS kernel-side sudah ada (misal dari 0001-k80-kernel-changes.patch)
-          if [ -f fs/susfs.c ] || grep -q "susfs_is_current_ksu_domain" fs/*.c include/linux/*.h 2>/dev/null; then
-            echo ">>> SUSFS kernel-side sudah ada di source tree; lewati patch SUSFS."
-          else
-            echo ">>> Cloning susfs4ksu..."
-            rm -rf /tmp/susfs4ksu
-            CLONED=0
-            for br in gki-android14-6.1-dev gki-android14-6.1 master; do
-              echo "Trying branch $br..."
-              if git clone --depth 1 --branch "$br" https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu 2>/dev/null; then
-                CLONED=1
-                echo "Cloned susfs4ksu branch $br"
-                break
-              fi
-              rm -rf /tmp/susfs4ksu
-            done
-            if [ "$CLONED" -ne 1 ]; then
-              echo "::error::Failed to clone susfs4ksu"
-              exit 1
+          # Clone susfs4ksu dulu untuk mendapatkan file header & fs pendukung
+          echo ">>> Cloning susfs4ksu..."
+          rm -rf /tmp/susfs4ksu
+          CLONED=0
+          for br in gki-android14-6.1-dev gki-android14-6.1 master; do
+            echo "Trying branch $br..."
+            if git clone --depth 1 --branch "$br" https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu 2>/dev/null; then
+              CLONED=1
+              echo "Cloned susfs4ksu branch $br"
+              break
             fi
+            rm -rf /tmp/susfs4ksu
+          done
+          if [ "$CLONED" -ne 1 ]; then
+            echo "::error::Failed to clone susfs4ksu"
+            exit 1
+          fi
 
+          # Selalu salin file header & fs SUSFS (termasuk susfs_def.h)
+          echo ">>> Copying SUSFS headers and fs files..."
+          if [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ]; then
+            cp -v /tmp/susfs4ksu/kernel_patches/include/linux/*.h include/linux/ 2>/dev/null || true
+          fi
+          if [ -d "/tmp/susfs4ksu/kernel_patches/fs" ]; then
+            cp -v /tmp/susfs4ksu/kernel_patches/fs/*.c fs/ 2>/dev/null || true
+          fi
+
+          # Pastikan susfs_def.h ada
+          if [ ! -f include/linux/susfs_def.h ]; then
+            echo "::error::include/linux/susfs_def.h masih belum ada setelah copy"
+            exit 1
+          fi
+
+          # Terapkan patch kernel SUSFS hanya jika belum ada indikasi SUSFS di kernel
+          if [ -f fs/susfs.c ] || grep -q "susfs_is_current_ksu_domain" fs/*.c include/linux/*.h 2>/dev/null; then
+            echo ">>> SUSFS kernel-side sudah ada di source tree; lewati patch kernel SUSFS."
+          else
             KERNEL_COMMON="."
             SUSFS_PATCH=$(find /tmp/susfs4ksu/kernel_patches -maxdepth 2 -type f \
               \( -name '*android14-6.1*.patch' -o -name '50_add_susfs_in_kernel.patch' \) \
               | sort | head -n 1 || true)
             if [ -z "$SUSFS_PATCH" ] || [ ! -f "$SUSFS_PATCH" ]; then
               echo "::error::SUSFS 6.1 patch not found"
-              ls -la /tmp/susfs4ksu/kernel_patches || true
               exit 1
             fi
-            echo ">>> Found SUSFS patch: $SUSFS_PATCH"
-
-            [ -d "/tmp/susfs4ksu/kernel_patches/fs" ] && \
-              cp -r /tmp/susfs4ksu/kernel_patches/fs/* "$KERNEL_COMMON/fs/" 2>/dev/null || true
-            [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ] && \
-              cp -r /tmp/susfs4ksu/kernel_patches/include/linux/* "$KERNEL_COMMON/include/linux/" 2>/dev/null || true
-
-            echo ">>> Applying SUSFS kernel patch..."
-            cd "$KERNEL_COMMON"
+            echo ">>> Applying SUSFS kernel patch: $SUSFS_PATCH"
             patch -p1 --fuzz=3 < "$SUSFS_PATCH" || {
               echo "::error::SUSFS patch failed to apply"
               exit 1
             }
-            echo ">>> SUSFS patch applied successfully."
+            echo ">>> SUSFS kernel patch applied successfully."
           fi
 
-          cd "$GITHUB_WORKSPACE/kernel"
+          # Pastikan config SUSFS aktif
           apply_susfs_config "$FRAGMENT"
           apply_susfs_config "$ZORN_CFG"
           [ -f "arch/arm64/configs/vendor/zorn_GKI.config" ] && apply_susfs_config "arch/arm64/configs/vendor/zorn_GKI.config"
 
-      # ──────────────────────────────────────────────────────────────
-      # Perbaikan kompilasi BakaSU
-      # ──────────────────────────────────────────────────────────────
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -338,9 +315,7 @@ jobs:
           git config user.email "ci@localhost"
           git config user.name "CI"
           python3 "$GITHUB_WORKSPACE/scripts/fix-tree.py" "$PWD"
-          echo "--- resulting task_struct ABI region ---"
-          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' \
-            include/linux/sched.h
+          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' include/linux/sched.h
 
       - name: Optionally drop GKI protected exports
         if: ${{ inputs.remove_protected_exports }}
@@ -401,10 +376,6 @@ jobs:
           info "Generating .config from $MAKE_DEFCONFIG"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 "$MAKE_DEFCONFIG"
 
-          # Kumpulkan fragment yang akan di-merge:
-          # 1. vendor/zorn_GKI.config (dari tree/patch)
-          # 2. configs/zorn_GKI.config (dari repo workflow)
-          # 3. kernel-configs/droidspaces-gki.config
           FRAGMENTS=()
           if [ -f "$KERNEL_ROOT/arch/arm64/configs/vendor/zorn_GKI.config" ]; then
             FRAGMENTS+=("$KERNEL_ROOT/arch/arm64/configs/vendor/zorn_GKI.config")
@@ -429,17 +400,10 @@ jobs:
 
           info "Disabling module signing"
           scripts/config --file "$OUT_DIR/.config" \
-            -d MODULE_SIG \
-            -d MODULE_SIG_ALL \
-            -d MODULE_SIG_FORCE \
-            -d MODULE_SIG_PROTECT \
-            -d MODULE_SIG_SHA1 \
-            -d MODULE_SIG_SHA224 \
-            -d MODULE_SIG_SHA256 \
-            -d MODULE_SIG_SHA384 \
-            -d MODULE_SIG_SHA512 2>/dev/null || true
+            -d MODULE_SIG -d MODULE_SIG_ALL -d MODULE_SIG_FORCE -d MODULE_SIG_PROTECT \
+            -d MODULE_SIG_SHA1 -d MODULE_SIG_SHA224 -d MODULE_SIG_SHA256 \
+            -d MODULE_SIG_SHA384 -d MODULE_SIG_SHA512 2>/dev/null || true
 
-          # Pastikan config BakaSU / SUSFS tetap aktif jika diintegrasikan
           for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_PATH \
                      KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
                      KSU_SUSFS_SUS_OVERLAYFS KSU_SUSFS_SPOOF_UNAME \
@@ -455,7 +419,6 @@ jobs:
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          # Verifikasi config wajib Droidspaces
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
           done
