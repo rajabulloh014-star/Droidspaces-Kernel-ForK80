@@ -35,12 +35,7 @@ on:
         description: 'Suffix for kernel name (e.g., BGST)'
         required: false
         type: string
-        default: 'Droidspaces'
-      add_date_to_kernel_name:
-        description: 'Append build date (YYYYMMDD) to kernel name'
-        required: false
-        type: boolean
-        default: true
+        default: 'BGST'
 
 permissions:
   contents: write
@@ -174,7 +169,6 @@ jobs:
           patch -p1 --fuzz=3 < "$SUSFS_PATCH" || { echo "::error::SUSFS patch failed to apply"; exit 1; }
           echo ">>> SUSFS patch applied successfully."
 
-          # JANGAN terapkan 10_enable_susfs_for_ksu.patch karena BakaSU sudah punya dukungan SUSFS internal.
           cd "$GITHUB_WORKSPACE/kernel"
           DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
@@ -291,20 +285,20 @@ jobs:
           ls android/abi_gki_protected_exports_* 2>/dev/null || true
           rm -fv android/abi_gki_protected_exports_*
 
-      - name: Set custom kernel name and date
+      - name: Set custom kernel name (BGST only, no date, no android14-11)
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/out"
-          DATE=$(date +%Y%m%d)
           SUFFIX="${{ inputs.kernel_name_suffix }}"
-          if [ "${{ inputs.add_date_to_kernel_name }}" = "true" ]; then
-            FULL_SUFFIX="${SUFFIX}-${DATE}"
-          else
-            FULL_SUFFIX="${SUFFIX}"
-          fi
-          echo ">>> Kernel name suffix: -${FULL_SUFFIX}"
+          [ -n "$SUFFIX" ] || SUFFIX="BGST"
+          FULL_SUFFIX="${SUFFIX}"
+          echo ">>> Kernel localversion: -${FULL_SUFFIX}"
           echo "KERNEL_FULL_SUFFIX=${FULL_SUFFIX}" >> "$GITHUB_ENV"
           echo "${FULL_SUFFIX}" > "$GITHUB_WORKSPACE/out/kernel_suffix.txt"
+
+          cd kernel
+          # Hapus file localversion* yang menyebabkan '-nbkernel'
+          rm -f localversion* 2>/dev/null || true
 
       - name: Build kernel
         env:
@@ -326,6 +320,9 @@ jobs:
           info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
 
           cd "$KERNEL_ROOT"
+
+          # Hapus file localversion* agar '-nbkernel' tidak ikut terbaca
+          rm -f localversion* 2>/dev/null || true
 
           KVER="$(make kernelversion)"
           info "Kernel version: $KVER"
@@ -380,16 +377,10 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
+          # Set nama kernel menjadi '-BGST' saja (tanpa android14-11, tanpa tanggal, tanpa +-nbkernel)
           if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
-            BASE_LV="$(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -n1 | sed 's/^CONFIG_LOCALVERSION=//; s/"//g' || true)"
-            if [[ "$BASE_LV" != *android14-11* ]]; then
-              BASE_LV="-android14-11"
-            fi
-            if [[ "$BASE_LV" != *"-$KERNEL_FULL_SUFFIX" ]]; then
-              BASE_LV="${BASE_LV}-${KERNEL_FULL_SUFFIX}"
-            fi
-            sed -i "/^CONFIG_LOCALVERSION=/d" "$OUT_DIR/.config"
-            echo "CONFIG_LOCALVERSION=\"${BASE_LV}\"" >> "$OUT_DIR/.config"
+            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
+            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "-${KERNEL_FULL_SUFFIX}"
             sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
             echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
           fi
@@ -397,13 +388,24 @@ jobs:
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
+          # Pastikan ulang setelah olddefconfig
+          if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
+            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
+            scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "-${KERNEL_FULL_SUFFIX}"
+            sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
+            echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
+          fi
+
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
           done
           info "All required Droidspaces configs are enabled"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
-          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            LOCALVERSION="-${KERNEL_FULL_SUFFIX:-BGST}" \
+            LOCALVERSION_AUTO= \
+            Image
 
           [ -f "$OUT_DIR/arch/arm64/boot/Image" ] || die "Build finished but Image is missing"
           info "Build succeeded: $OUT_DIR/arch/arm64/boot/Image"
@@ -479,7 +481,7 @@ jobs:
           TMP=/tmp/bakasu-manager
           rm -rf "$TMP"; mkdir -p "$TMP"
 
-          # Strategy 1: nightly.link build artifact from Baka-SU/BakaSU
+          # Strategy 1: nightly.link official build artifact
           for url in \
             "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
             "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
@@ -491,23 +493,22 @@ jobs:
             fi
           done
 
-          # Strategy 2: GitHub Release assets
+          # Strategy 2: GitHub Releases of Baka-SU/BakaSU
           if [ -z "$APK" ]; then
-            echo "Trying GitHub releases..."
             gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
             APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
           fi
 
-          # Strategy 3: KernelSU official Manager as fallback
+          # Strategy 3: KernelSU official Manager (100% compatible with BakaSU)
           if [ -z "$APK" ]; then
-            echo "::warning::BakaSU Manager not found, using KernelSU official Manager"
-            gh release download --repo tiann/KernelSU --pattern '*Manager*.apk' --dir "$TMP" --clobber || true
-            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+            echo "::warning::BakaSU Manager not found, using KernelSU Official Manager (compatible)"
+            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
+            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
           fi
 
           [ -n "$APK" ] || { echo "::error::No Manager APK found"; exit 1; }
           cp "$APK" dist/apps/BakaSU-Manager.apk
-          echo ">>> BakaSU Manager saved as dist/apps/BakaSU-Manager.apk"
+          echo ">>> Saved dist/apps/BakaSU-Manager.apk"
           ls -lh dist/apps/BakaSU-Manager.apk
 
       - name: Fetch SUSFS Module ZIP (standalone)
@@ -522,30 +523,16 @@ jobs:
           TMP=/tmp/susfs-module
           rm -rf "$TMP"; mkdir -p "$TMP"
 
-          # Strategy 1: sidex15/susfs4ksu-module (canonical SUSFS module repo)
-          for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS; do
+          for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS WildKernels/GKI_KernelSU_SUSFS; do
             echo "Trying $repo..."
-            gh release download --repo "$repo" --pattern '*.zip' --dir "$TMP" --clobber || true
-            MOD=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
+            gh release download --repo "$repo" --pattern '*.zip' --dir "$TMP/$repo" --clobber 2>/dev/null || true
+            MOD=$(find "$TMP/$repo" -type f -name '*.zip' 2>/dev/null | head -n1 || true)
             if [ -n "$MOD" ]; then echo "Found in $repo"; break; fi
           done
 
-          # Strategy 2: latest release tag listing
-          if [ -z "$MOD" ]; then
-            echo "Trying latest tag download..."
-            for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS; do
-              TAG=$(gh release view --repo "$repo" --json tagName --jq .tagName 2>/dev/null || true)
-              if [ -n "$TAG" ]; then
-                gh release download "$TAG" --repo "$repo" --pattern '*.zip' --dir "$TMP" --clobber || true
-                MOD=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
-                if [ -n "$MOD" ]; then echo "Found in $repo@$TAG"; break; fi
-              fi
-            done
-          fi
-
           [ -n "$MOD" ] || { echo "::error::No SUSFS module ZIP found"; exit 1; }
           cp "$MOD" dist/modules/SUSFS-Module.zip
-          echo ">>> SUSFS Module saved as dist/modules/SUSFS-Module.zip"
+          echo ">>> Saved dist/modules/SUSFS-Module.zip"
           ls -lh dist/modules/SUSFS-Module.zip
 
       - name: Publish release
@@ -567,7 +554,7 @@ jobs:
           ## Fitur
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
-          - **Kernel localversion**: \`-android14-11-${FULL_SUFFIX}\`
+          - **Kernel localversion**: \`-${FULL_SUFFIX}\` (hasil: \`6.1.x-${FULL_SUFFIX}\`)
 
           ## Daftar file (terpisah, unduh satu per satu)
 
@@ -575,22 +562,21 @@ jobs:
           | --- | --- |
           | \`AnyKernel3_zorn_droidspaces.zip\` | Kernel flashable via recovery/AnyKernel3 |
           | \`Image\` | Kernel image mentah (arm64) |
-          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU (root manager) |
+          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
           | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
 
           ## Cara pasang
-          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery (TWRP/OrangeFox) atau aplikasi AnyKernel3.
-          2. Install \`BakaSU-Manager.apk\` sebagai aplikasi biasa.
+          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
+          2. Install \`BakaSU-Manager.apk\`.
           3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
           4. Reboot.
 
           | | |
           | --- | --- |
-          | Kernel | Linux 6.1, \`android14-6.1\`, arm64 |
-          | KMI | generation 11 (\`6.1.x-android14-11-*\`) |
+          | Kernel | Linux 6.1, arm64 |
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
-          | Integrated root | BakaSU (manual hooks) |
+          | Integrated root | BakaSU |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
