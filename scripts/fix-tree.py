@@ -56,13 +56,13 @@ def fix_kernel_release_suffix(root: Path) -> None:
     data = script.read_bytes()
     branded_line = b'echo "${res}-nbkernel"'
     if data.rstrip(b"\r\n").splitlines()[-1:] == [branded_line]:
-        info("Kernel release already ends with -nbkernel")
+        info("Kernel release already ends with -Bgstkernel")
         return
     ending = re.search(rb'(?m)^echo "\$res"(?P<eol>(?:\r?\n)*)\Z', data)
     if ending is None:
         die("Unexpected scripts/setlocalversion ending; cannot append -nbkernel safely")
     script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
-    info("Appended -nbkernel after the complete kernel release string")
+    info("Appended -Bgstkernel after the complete kernel release string")
 
 
 def fix_extract_cert(root: Path) -> None:
