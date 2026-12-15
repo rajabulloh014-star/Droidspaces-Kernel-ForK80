@@ -209,6 +209,64 @@ jobs:
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
 
+      # ──────────────────────────────────────────────────────────────
+      # Pastikan hook ksu_handle_setresuid ada di kernel/sys.c
+      # ──────────────────────────────────────────────────────────────
+      - name: Add manual ksu_handle_setresuid hook
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("kernel/sys.c")
+          text = p.read_text(errors="ignore")
+
+          if "ksu_handle_setresuid" in text:
+              print("ksu_handle_setresuid already present in kernel/sys.c")
+          else:
+              block = (
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\textern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
+                  "\tif (ksu_handle_setresuid(ruid, euid, suid)) {\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\t}\n"
+                  "#endif\n"
+              )
+
+              # 1) Coba sisipkan di SYSCALL_DEFINE3(setresuid, ...)
+              m = re.search(
+                  r'(SYSCALL_DEFINE3\(setresuid\s*,[^\)]*\)\s*\n\{)',
+                  text,
+              )
+              if m:
+                  text = text[:m.end()] + block + text[m.end():]
+                  print("Patched SYSCALL_DEFINE3(setresuid) in kernel/sys.c")
+              else:
+                  # 2) Fallback: sisipkan di long __sys_setresuid(...)
+                  m2 = re.search(
+                      r'(long\s+__sys_setresuid\s*\([^\)]*\)\s*\n\{)',
+                      text,
+                  )
+                  if m2:
+                      text = text[:m2.end()] + block + text[m2.end():]
+                      print("Patched __sys_setresuid in kernel/sys.c")
+                  else:
+                      print("ERROR: cannot locate setresuid function in kernel/sys.c")
+                      raise SystemExit(1)
+
+              p.write_text(text)
+
+          # Verifikasi akhir
+          final = p.read_text(errors="ignore")
+          if "ksu_handle_setresuid" not in final:
+              print("ERROR: ksu_handle_setresuid still missing")
+              raise SystemExit(1)
+          print("Verified ksu_handle_setresuid in kernel/sys.c")
+          PY
+          grep -n "ksu_handle_setresuid" kernel/sys.c
+
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -358,7 +416,6 @@ jobs:
           info "Generating .config from $MAKE_DEFCONFIG"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 "$MAKE_DEFCONFIG"
 
-          # Merge fragments: configs/zorn_GKI.config dulu, lalu droidspaces-gki.config
           FRAGMENTS=()
           if [ -n "$ZORN_CONFIG" ] && [ -f "$ZORN_CONFIG" ]; then
             FRAGMENTS+=("$ZORN_CONFIG")
