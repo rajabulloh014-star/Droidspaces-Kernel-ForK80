@@ -190,6 +190,92 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
 
+      # ──────────────────────────────────────────────────────────────
+      # Integrasi fitur Wild Kernels
+      # ──────────────────────────────────────────────────────────────
+      - name: Integrate Wild Kernels features (NoMount, NTSync, Unicode, USB Arsenal)
+        run: |
+          set -euo pipefail
+          cd kernel
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
+          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
+
+          echo ">>> [1/6] NoMount integration..."
+          # NoMount: VFS path redirection (maxsteeel/nomount)
+          if curl -LSsf "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" -o /tmp/nomount_setup.sh; then
+            bash /tmp/nomount_setup.sh || echo "::warning::NoMount setup script had issues, continuing"
+            echo "CONFIG_NOMOUNT=y" >> "$FRAGMENT"
+          else
+            echo "::warning::NoMount setup script not reachable, skipping"
+          fi
+
+          echo ">>> [2/6] NTSync patches..."
+          # NTSync base + android14-6.1 patch (Goldzxcbug/Droidspaces_Kernel_patch)
+          for p in ntsync_base.patch android14-6.1.patch; do
+            url="https://raw.githubusercontent.com/Goldzxcbug/Droidspaces_Kernel_patch/main/${p}"
+            if curl -LSsf "$url" -o "/tmp/${p}"; then
+              patch -p1 --fuzz=3 < "/tmp/${p}" || echo "::warning::NTSync patch ${p} failed (maybe already present)"
+            else
+              echo "::warning::NTSync patch ${p} not found"
+            fi
+          done
+          echo "CONFIG_NTSYNC=y" >> "$FRAGMENT"
+
+          echo ">>> [3/6] Unicode fix..."
+          # Upstream unicode: Fix utf8_load() error path (c4b6c178)
+          if curl -LSsf "https://gitlab.com/Linaro/lkft/mirrors/android/android-common-biweekly-second/-/commit/c4b6c1781f6cc4e2283120ac8d873864b8056f21.patch" -o /tmp/unicode_fix.patch; then
+            patch -p1 --fuzz=3 < /tmp/unicode_fix.patch || echo "::warning::Unicode fix already applied or failed"
+          else
+            echo "::warning::Unicode fix patch not reachable"
+          fi
+
+          echo ">>> [4/6] Networking (BBR, WireGuard, IPSet, TTL, CAKE)..."
+          cat >> "$FRAGMENT" <<'EOF'
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_TCP_CONG_CAKE=y
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_NET_SCH_FQ_CODEL=y
+          CONFIG_WIREGUARD=y
+          CONFIG_IP_SET=y
+          CONFIG_IP_SET_HASH_NET=y
+          CONFIG_NETFILTER_XT_TARGET_TTL=y
+          CONFIG_IP6_NF_TARGET_HL=y
+          CONFIG_NF_NAT_IPV6=y
+          CONFIG_IPV6_NAT=y
+          CONFIG_CGROUP_NET_PRIO=y
+          CONFIG_CGROUP_NET_CLASSID=y
+          EOF
+
+          echo ">>> [5/6] Ptrace Leak Fix (via SUSFS on 6.1)..."
+          # 6.1+ sudah upstream, cukup pastikan SUSFS aktif
+          echo "CONFIG_KSU_SUSFS=y" >> "$FRAGMENT"
+
+          echo ">>> [6/6] USB Arsenal (configfs gadget) + disable BTF/eBPF/FUSE-BPF..."
+          cat >> "$FRAGMENT" <<'EOF'
+          CONFIG_USB_CONFIGFS=y
+          CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+          CONFIG_USB_CONFIGFS_F_HID=y
+          CONFIG_USB_CONFIGFS_F_ECM=y
+          CONFIG_USB_CONFIGFS_F_RNDIS=y
+          CONFIG_USB_CONFIGFS_F_NCM=y
+          CONFIG_USB_CONFIGFS_F_ACM=y
+          CONFIG_USB_CONFIGFS_SERIAL=y
+          CONFIG_USB_CONFIGFS_UEVENT=y
+          CONFIG_USB_GADGETFS=y
+          CONFIG_USB_RAW_GADGET=y
+          # BTF / eBPF / FUSE-BPF disabled sesuai permintaan
+          CONFIG_DEBUG_INFO_BTF=n
+          CONFIG_BPF_SYSCALL=n
+          CONFIG_FUSE_BPF=n
+          # CONFIG_DEBUG_INFO_BTF is not set
+          # CONFIG_BPF_SYSCALL is not set
+          # CONFIG_FUSE_BPF is not set
+          EOF
+
+          echo ">>> Wild Kernels features applied."
+          echo "--- Fragment tail ---"
+          tail -n 40 "$FRAGMENT" || true
+
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -297,7 +383,6 @@ jobs:
           echo "${FULL_SUFFIX}" > "$GITHUB_WORKSPACE/out/kernel_suffix.txt"
 
           cd kernel
-          # Hapus semua file localversion* yang menyebabkan -nbkernel
           rm -f localversion* 2>/dev/null || true
 
       - name: Build kernel
@@ -321,7 +406,6 @@ jobs:
 
           cd "$KERNEL_ROOT"
 
-          # Bersihkan sisa -nbkernel
           rm -f localversion* 2>/dev/null || true
           rm -f "$OUT_DIR"/localversion* 2>/dev/null || true
 
@@ -344,7 +428,6 @@ jobs:
           export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
           export LOCALVERSION=""
 
-          # Netralkan scripts/setlocalversion agar tidak menambah -nbkernel atau '+'
           cat > scripts/setlocalversion <<'SLV'
           #!/bin/sh
           echo ""
@@ -378,15 +461,23 @@ jobs:
           for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_MOUNT \
                      KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS \
                      KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-                     KSU_SUSFS_ENABLE_LOG; do
+                     KSU_SUSFS_ENABLE_LOG NOMOUNT NTSYNC \
+                     USB_CONFIGFS USB_CONFIGFS_MASS_STORAGE USB_CONFIGFS_F_HID \
+                     USB_CONFIGFS_F_ECM USB_CONFIGFS_F_RNDIS USB_CONFIGFS_F_NCM \
+                     USB_CONFIGFS_F_ACM TCP_CONG_BBR WIREGUARD IP_SET \
+                     NETFILTER_XT_TARGET_TTL; do
             if grep -q "^CONFIG_${opt}=" "$OUT_DIR/.config" 2>/dev/null || \
-               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig 2>/dev/null; then
+               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig fs/Kconfig 2>/dev/null; then
               scripts/config --file "$OUT_DIR/.config" -e "$opt" 2>/dev/null || true
             fi
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
-          # Kosongkan LOCALVERSION di .config — nanti diisi lewat make
+          # BTF / eBPF / FUSE-BPF disabled
+          scripts/config --file "$OUT_DIR/.config" -d DEBUG_INFO_BTF 2>/dev/null || true
+          scripts/config --file "$OUT_DIR/.config" -d BPF_SYSCALL 2>/dev/null || true
+          scripts/config --file "$OUT_DIR/.config" -d FUSE_BPF 2>/dev/null || true
+
           scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
           sed -i "/^CONFIG_LOCALVERSION=/d" "$OUT_DIR/.config"
           echo 'CONFIG_LOCALVERSION=""' >> "$OUT_DIR/.config"
@@ -402,7 +493,6 @@ jobs:
           info "All required Droidspaces configs are enabled"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
-          # LOCALVERSION hanya di-set di sini (sekali saja)
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             LOCALVERSION="-${KERNEL_FULL_SUFFIX:-BGST}" \
             Image
@@ -551,6 +641,9 @@ jobs:
           ## Fitur
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
+          - **NoMount / Networking / NTSync / Ptrace Leak Fix / Unicode Fix**
+          - **USB Arsenal** (ConfigFS gadget)
+          - **BTF / eBPF / FUSE-BPF**: disabled
           - **Kernel localversion**: \`-${FULL_SUFFIX}\` (hasil: \`6.1.x-${FULL_SUFFIX}\`)
 
           ## Daftar file (terpisah, unduh satu per satu)
