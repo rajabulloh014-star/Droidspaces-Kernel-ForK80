@@ -275,7 +275,6 @@ jobs:
           if "ksu_handle_execveat" in text:
               print("ksu_handle_execveat already present in fs/exec.c")
           else:
-              # 1) Tambahkan deklarasi extern sebelum definisi do_execveat_common
               m = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{)', text)
               if not m:
                   print("ERROR: cannot find do_execveat_common definition")
@@ -289,7 +288,6 @@ jobs:
               )
               text = text[:m.start()] + decl + text[m.start():]
 
-              # 2) Sisipkan pemanggilan ksu_handle_execveat setelah int retval;
               m2 = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{.*?int retval;)', text, re.DOTALL)
               if m2 and "ksu_handle_execveat(&fd" not in text:
                   insert_pos = m2.end()
@@ -304,7 +302,6 @@ jobs:
                   print("ERROR: cannot find int retval; in do_execveat_common or hook already present")
                   raise SystemExit(1)
 
-              # 3) Sisipkan pemanggilan ksu_handle_post_execveat sebelum putname(filename) di out_ret
               m3 = re.search(r'(out_ret:\s*\n)(.*?)(putname\(filename\);)', text, re.DOTALL)
               if m3 and "ksu_handle_post_execveat(&fd" not in text:
                   insert_pos = m3.start(3)
@@ -328,6 +325,58 @@ jobs:
           print("Verified ksu_handle_execveat and ksu_handle_post_execveat in fs/exec.c")
           PY
           grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
+
+      - name: Add manual ksu_handle_faccessat hook
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("fs/open.c")
+          text = p.read_text(errors="ignore")
+
+          if "ksu_handle_faccessat" in text:
+              print("ksu_handle_faccessat already present in fs/open.c")
+          else:
+              decl = (
+                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n"
+                  "#endif\n"
+              )
+              # Tambahkan deklarasi extern di atas SYSCALL_DEFINE3(faccessat, ...)
+              m = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find SYSCALL_DEFINE3(faccessat) in fs/open.c")
+                  raise SystemExit(1)
+
+              text = text[:m.start()] + decl + text[m.start():]
+
+              # Sisipkan pemanggilan hook di dalam fungsi
+              m2 = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{.*?int res;)', text, re.DOTALL)
+              if not m2:
+                  print("ERROR: cannot find 'int res;' inside faccessat")
+                  raise SystemExit(1)
+
+              insert_pos = m2.end()
+              hook_call = (
+                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+                  "#endif\n"
+              )
+              text = text[:insert_pos] + hook_call + text[insert_pos:]
+              print("Inserted ksu_handle_faccessat call")
+
+              p.write_text(text)
+
+          final = p.read_text(errors="ignore")
+          if "ksu_handle_faccessat(&dfd" not in final:
+              print("ERROR: ksu_handle_faccessat hook still missing")
+              raise SystemExit(1)
+          print("Verified ksu_handle_faccessat in fs/open.c")
+          PY
+          grep -n "ksu_handle_faccessat" fs/open.c
 
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
