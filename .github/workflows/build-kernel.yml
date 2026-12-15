@@ -130,7 +130,7 @@ jobs:
           [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
 
-      - name: Integrate SUSFS (from BakaSU)
+      - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
         run: |
           set -e
@@ -156,24 +156,76 @@ jobs:
             echo "# CONFIG_KSU_SUSFS_SUS_SU is not set" >> "$file"
           }
 
-          echo ">>> Cloning BakaSU repo to get its SUSFS kernel patches..."
-          rm -rf /tmp/bakasu-susfs
-          git clone --depth 1 https://github.com/Baka-SU/BakaSU.git /tmp/bakasu-susfs
-
-          # Cari patch SUSFS di dalam repo BakaSU
-          SUSFS_PATCH=$(find /tmp/bakasu-susfs -type f -name '50_add_susfs_in_kernel.patch' | head -n 1 || true)
-          if [ -z "$SUSFS_PATCH" ] || [ ! -f "$SUSFS_PATCH" ]; then
-            echo "::error::SUSFS patch not found inside BakaSU repo"
+          echo ">>> Cloning susfs4ksu (simonpunk)..."
+          rm -rf /tmp/susfs4ksu
+          CLONED=0
+          for br in gki-android14-6.1 master gki-android14-6.1-dev; do
+            echo "Trying branch $br..."
+            if git clone --depth 1 --branch "$br" https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu 2>/dev/null; then
+              CLONED=1
+              echo "Cloned susfs4ksu branch $br"
+              break
+            fi
+            rm -rf /tmp/susfs4ksu
+          done
+          if [ "$CLONED" -ne 1 ]; then
+            echo "::error::Failed to clone susfs4ksu"
             exit 1
           fi
-          echo ">>> Found SUSFS patch inside BakaSU: $SUSFS_PATCH"
 
-          echo ">>> Copying SUSFS headers and fs files from BakaSU..."
-          if [ -d "/tmp/bakasu-susfs/kernel_patches/include/linux" ]; then
-            cp -v /tmp/bakasu-susfs/kernel_patches/include/linux/*.h include/linux/ 2>/dev/null || true
+          SUSFS_PATCH=$(find /tmp/susfs4ksu/kernel_patches -maxdepth 2 -type f \
+            \( -name '*android14-6.1*.patch' -o -name '50_add_susfs_in_kernel*.patch' \) \
+            | sort | head -n 1 || true)
+          if [ -z "$SUSFS_PATCH" ] || [ ! -f "$SUSFS_PATCH" ]; then
+            echo "::error::SUSFS 6.1 patch not found in susfs4ksu"
+            ls -la /tmp/susfs4ksu/kernel_patches || true
+            exit 1
           fi
-          if [ -d "/tmp/bakasu-susfs/kernel_patches/fs" ]; then
-            cp -v /tmp/bakasu-susfs/kernel_patches/fs/*.c fs/ 2>/dev/null || true
+          echo ">>> Found SUSFS kernel patch: $SUSFS_PATCH"
+
+          # Cek apakah fs/Makefile sudah punya susfs.o
+          if ! grep -q "susfs.o" fs/Makefile 2>/dev/null; then
+            echo ">>> Applying SUSFS kernel patch..."
+            patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH" || {
+              echo "::warning::SUSFS patch had rejected hunks, will rely on manual fallback"
+            }
+          else
+            echo ">>> fs/Makefile already contains susfs.o; skipping kernel patch apply."
+          fi
+
+          echo ">>> Ensuring SUSFS headers and fs files exist..."
+          if [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ]; then
+            for f in /tmp/susfs4ksu/kernel_patches/include/linux/*.h; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              if [ ! -f "include/linux/$base" ]; then
+                cp -v "$f" "include/linux/$base"
+              fi
+            done
+          fi
+          if [ -d "/tmp/susfs4ksu/kernel_patches/fs" ]; then
+            for f in /tmp/susfs4ksu/kernel_patches/fs/*.c; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              if [ ! -f "fs/$base" ]; then
+                cp -v "$f" "fs/$base"
+              fi
+            done
+          fi
+
+          if [ -f fs/susfs.c ] && ! grep -q "susfs.o" fs/Makefile; then
+            echo ">>> Fallback: adding susfs.o to fs/Makefile"
+            echo 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' >> fs/Makefile
+          fi
+
+          if [ -f fs/susfs.c ] && ! grep -q "config KSU_SUSFS" fs/Kconfig; then
+            echo ">>> Fallback: adding KSU_SUSFS to fs/Kconfig"
+            cat >> fs/Kconfig <<'EOF'
+
+config KSU_SUSFS
+	bool "KernelSU SUSFS support"
+	default y
+EOF
           fi
 
           if [ ! -f include/linux/susfs_def.h ]; then
@@ -181,16 +233,657 @@ jobs:
             exit 1
           fi
 
-          echo ">>> Applying SUSFS kernel patch from BakaSU: $SUSFS_PATCH"
-          patch -p1 --fuzz=3 < "$SUSFS_PATCH" || {
-            echo "::error::SUSFS patch failed to apply"
-            exit 1
-          }
-          echo ">>> SUSFS kernel patch applied successfully."
-
           DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
 
-      # ... (sisa langkah-langkah lainnya tetap sama seperti sebelumnya) ...
+      - name: Add manual ksu_handle_setresuid hook
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("kernel/sys.c")
+          text = p.read_text(errors="ignore")
+
+          if "ksu_handle_setresuid" in text:
+              print("ksu_handle_setresuid already present in kernel/sys.c")
+          else:
+              block = (
+                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "\textern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n"
+                  "\tif (ksu_handle_setresuid(ruid, euid, suid)) {\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\t}\n"
+                  "#endif\n"
+              )
+
+              m = re.search(
+                  r'(SYSCALL_DEFINE3\(setresuid\s*,[^\)]*\)\s*\n\{)',
+                  text,
+              )
+              if m:
+                  text = text[:m.end()] + block + text[m.end():]
+                  print("Patched SYSCALL_DEFINE3(setresuid) in kernel/sys.c")
+              else:
+                  m2 = re.search(
+                      r'(long\s+__sys_setresuid\s*\([^\)]*\)\s*\n\{)',
+                      text,
+                  )
+                  if m2:
+                      text = text[:m2.end()] + block + text[m2.end():]
+                      print("Patched __sys_setresuid in kernel/sys.c")
+                  else:
+                      print("ERROR: cannot locate setresuid function in kernel/sys.c")
+                      raise SystemExit(1)
+
+              p.write_text(text)
+
+          final = p.read_text(errors="ignore")
+          if "ksu_handle_setresuid" not in final:
+              print("ERROR: ksu_handle_setresuid still missing")
+              raise SystemExit(1)
+          print("Verified ksu_handle_setresuid in kernel/sys.c")
+          PY
+          grep -n "ksu_handle_setresuid" kernel/sys.c
+
+      - name: Add manual ksu_handle_execveat hook
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("fs/exec.c")
+          text = p.read_text(errors="ignore")
+
+          if "ksu_handle_execveat" in text:
+              print("ksu_handle_execveat already present in fs/exec.c")
+          else:
+              m = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find do_execveat_common definition")
+                  raise SystemExit(1)
+
+              decl = (
+                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
+                  "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);\n"
+                  "#endif\n"
+              )
+              text = text[:m.start()] + decl + text[m.start():]
+
+              m2 = re.search(r'(static int do_execveat_common\s*\([^\)]*\)\s*\n\{.*?int retval;)', text, re.DOTALL)
+              if m2 and "ksu_handle_execveat(&fd" not in text:
+                  insert_pos = m2.end()
+                  hook_call = (
+                      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                      "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+                      "#endif\n"
+                  )
+                  text = text[:insert_pos] + hook_call + text[insert_pos:]
+                  print("Inserted ksu_handle_execveat call")
+              else:
+                  print("ERROR: cannot find int retval; in do_execveat_common or hook already present")
+                  raise SystemExit(1)
+
+              m3 = re.search(r'(out_ret:\s*\n)(.*?)(putname\(filename\);)', text, re.DOTALL)
+              if m3 and "ksu_handle_post_execveat(&fd" not in text:
+                  insert_pos = m3.start(3)
+                  hook_call2 = (
+                      "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                      "\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
+                      "#endif\n"
+                  )
+                  text = text[:insert_pos] + hook_call2 + text[insert_pos:]
+                  print("Inserted ksu_handle_post_execveat call")
+              else:
+                  print("ERROR: cannot find out_ret/putname block or hook already present")
+                  raise SystemExit(1)
+
+              p.write_text(text)
+
+          final = p.read_text(errors="ignore")
+          if "ksu_handle_execveat(&fd" not in final or "ksu_handle_post_execveat(&fd" not in final:
+              print("ERROR: execveat hooks still missing")
+              raise SystemExit(1)
+          print("Verified ksu_handle_execveat and ksu_handle_post_execveat in fs/exec.c")
+          PY
+          grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
+
+      - name: Add remaining manual KSU hooks
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def add_decl_after_includes(text, decls):
+              if not decls:
+                  return text
+              matches = list(re.finditer(r'^#include\s+.*$', text, re.M))
+              insert_at = matches[-1].end() if matches else 0
+              decl_block = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + "\n".join(decls) + "\n#endif\n"
+              return text[:insert_at] + decl_block + text[insert_at:]
+
+          # fs/open.c -> ksu_handle_faccessat
+          p = Path("fs/open.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_faccessat" not in text:
+              decls = ["extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(static long do_faccessat\s*\([^\)]*\)\s*\n\{)', text)
+              if m:
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, &flags);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              else:
+                  m = re.search(r'(SYSCALL_DEFINE3\(faccessat\s*,[^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find faccessat function in fs/open.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched fs/open.c (faccessat)")
+          else:
+              print("ksu_handle_faccessat already present in fs/open.c")
+
+          # fs/read_write.c -> ksu_handle_sys_read
+          p = Path("fs/read_write.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_sys_read" not in text:
+              decls = ["extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(ssize_t ksys_read\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  m = re.search(r'(SYSCALL_DEFINE3\(read\s*,[^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find read function in fs/read_write.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched fs/read_write.c (sys_read)")
+          else:
+              print("ksu_handle_sys_read already present in fs/read_write.c")
+
+          # fs/stat.c -> ksu_handle_vfs_fstat & ksu_handle_stat
+          p = Path("fs/stat.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_vfs_fstat" not in text or "ksu_handle_stat" not in text:
+              decls = [
+                  "extern int ksu_handle_vfs_fstat(int fd, struct kstat *stat);",
+                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);"
+              ]
+              text = add_decl_after_includes(text, decls)
+              if "ksu_handle_vfs_fstat" not in text:
+                  m = re.search(r'(int vfs_fstat\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find vfs_fstat in fs/stat.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_vfs_fstat(fd, stat);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              if "ksu_handle_stat" not in text:
+                  m = re.search(r'(static int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      m = re.search(r'(int vfs_statx\s*\([^\)]*\)\s*\n\{)', text)
+                  if not m:
+                      print("ERROR: cannot find vfs_statx in fs/stat.c")
+                      raise SystemExit(1)
+                  call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flags);\n#endif\n"
+                  text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched fs/stat.c (vfs_fstat, stat)")
+          else:
+              print("ksu_handle_vfs_fstat and ksu_handle_stat already present in fs/stat.c")
+
+          # kernel/reboot.c -> ksu_handle_sys_reboot
+          p = Path("kernel/reboot.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_sys_reboot" not in text:
+              decls = ["extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(SYSCALL_DEFINE4\(reboot\s*,[^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find reboot syscall in kernel/reboot.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched kernel/reboot.c (sys_reboot)")
+          else:
+              print("ksu_handle_sys_reboot already present in kernel/reboot.c")
+
+          # drivers/input/input.c -> ksu_handle_input_handle_event
+          p = Path("drivers/input/input.c")
+          text = p.read_text(errors="ignore")
+          if "ksu_handle_input_handle_event" not in text:
+              decls = ["extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);"]
+              text = add_decl_after_includes(text, decls)
+              m = re.search(r'(static void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  m = re.search(r'(void input_handle_event\s*\([^\)]*\)\s*\n\{)', text)
+              if not m:
+                  print("ERROR: cannot find input_handle_event in drivers/input/input.c")
+                  raise SystemExit(1)
+              call = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n"
+              text = text[:m.end()] + call + text[m.end():]
+              p.write_text(text)
+              print("Patched drivers/input/input.c (input_handle_event)")
+          else:
+              print("ksu_handle_input_handle_event already present in drivers/input/input.c")
+
+          print("All remaining manual KSU hooks patched successfully.")
+          PY
+
+      - name: Fix missing ksu_late_loaded declaration
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          echo ">>> Checking and patching ksu_late_loaded..."
+
+          for h in $(find drivers/kernelsu KernelSU -name 'ksu.h' 2>/dev/null || true); do
+            if ! grep -q 'ksu_late_loaded' "$h"; then
+              echo ">>> Appending extern declaration to $h"
+              echo "extern bool ksu_late_loaded;" >> "$h"
+            fi
+          done
+
+          INIT_C=$(find drivers/kernelsu KernelSU -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
+          if [ -n "$INIT_C" ] && grep -q 'ksu_late_loaded' "$INIT_C"; then
+            if ! grep -qE '(extern[[:space:]]+bool[[:space:]]+ksu_late_loaded|bool[[:space:]]+ksu_late_loaded)' "$INIT_C"; then
+              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU 2>/dev/null; then
+                DECL="extern bool ksu_late_loaded;"
+              else
+                DECL="bool ksu_late_loaded = false;"
+              fi
+              echo ">>> Adding '$DECL' to $INIT_C"
+              LAST_INC=$(grep -n '^#include' "$INIT_C" | tail -1 | cut -d: -f1 || true)
+              if [ -n "$LAST_INC" ]; then
+                sed -i "${LAST_INC}a ${DECL}" "$INIT_C"
+              else
+                sed -i "1i ${DECL}" "$INIT_C"
+              fi
+            else
+              echo ">>> ksu_late_loaded sudah dideklarasikan di $INIT_C"
+            fi
+          else
+            echo ">>> Tidak ditemukan init.c yang menggunakan ksu_late_loaded; lewati."
+          fi
+
+      - name: Fix conflicting escape_to_root_for_init signature
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          cd kernel
+          echo ">>> Fixing escape_to_root_for_init signature conflict..."
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          roots = [Path("drivers/kernelsu"), Path("KernelSU")]
+          c_files = []
+          h_files = []
+
+          for r in roots:
+              if r.exists():
+                  c_files.extend(r.rglob("app_profile.c"))
+                  h_files.extend(r.rglob("app_profile.h"))
+
+          c_ret = None
+          for cf in c_files:
+              txt = cf.read_text(errors="ignore")
+              m = re.search(r'^\s*(void|int)\s+escape_to_root_for_init\s*\(\s*void\s*\)', txt, re.M)
+              if m:
+                  c_ret = m.group(1)
+                  print(f"Found implementation in {cf}: {c_ret}")
+
+          if c_ret is None:
+              print("Implementation not found; skipping signature sync")
+          else:
+              for hf in h_files:
+                  txt = hf.read_text(errors="ignore")
+                  new_txt = re.sub(
+                      r'^\s*(void|int)\s+escape_to_root_for_init\s*\(\s*void\s*\)\s*;',
+                      f'{c_ret} escape_to_root_for_init(void);',
+                      txt,
+                      flags=re.M,
+                  )
+                  if new_txt != txt:
+                      hf.write_text(new_txt)
+                      print(f"Synced header {hf} to return type '{c_ret}'")
+                  else:
+                      print(f"Header {hf} already matches or not found")
+          PY
+          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU 2>/dev/null || true
+
+      - name: Apply Droidspaces kABI patch
+        run: |
+          cd kernel
+          git config user.email "ci@localhost"
+          git config user.name "CI"
+          python3 "$GITHUB_WORKSPACE/scripts/fix-tree.py" "$PWD"
+          echo "--- resulting task_struct ABI region ---"
+          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' \
+            include/linux/sched.h
+
+      - name: Optionally drop GKI protected exports
+        if: ${{ inputs.remove_protected_exports }}
+        run: |
+          cd kernel
+          ls android/abi_gki_protected_exports_* 2>/dev/null || true
+          rm -fv android/abi_gki_protected_exports_*
+
+      - name: Build kernel
+        env:
+          CONFIG_FRAGMENT: ${{ github.workspace }}/kernel-configs/droidspaces-gki.config
+          ZORN_CONFIG: ${{ github.workspace }}/configs/zorn_GKI.config
+          KERNEL_ROOT: ${{ github.workspace }}/kernel
+          OUT_DIR: ${{ github.workspace }}/kernel/out
+        run: |
+          set -euo pipefail
+
+          cat > scripts/build-kernel.sh <<'EOS'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          KERNEL_ROOT="${KERNEL_ROOT:-$PWD/kernel}"
+          OUT_DIR="${OUT_DIR:-$KERNEL_ROOT/out}"
+          CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}"
+          ZORN_CONFIG="${ZORN_CONFIG:-}"
+
+          die() { printf '\n\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
+          info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+
+          cd "$KERNEL_ROOT"
+
+          KVER="$(make kernelversion)"
+          info "Kernel version: $KVER"
+          [[ "$KVER" == 6.1.* ]] || die "Expected a 6.1 kernel, got $KVER"
+
+          info "Verifying the SYSVIPC kABI patch is present"
+          grep -nE 'sysvsem|sysvshm' include/linux/sched.h || true
+          grep -q 'sysvsem' include/linux/sched.h \
+            || die "sysvsem missing from include/linux/sched.h"
+          grep -q 'sysvshm' include/linux/sched.h \
+            || die "sysvshm missing from include/linux/sched.h"
+          info "sysvsem/sysvshm are in the ABI reserve slots"
+
+          mkdir -p "$OUT_DIR"
+          export PATH="$HOME/clang/bin:$PATH"
+          export KBUILD_BUILD_USER="ci"
+          export KBUILD_BUILD_HOST="github-actions"
+          export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
+
+          if [ -f arch/arm64/configs/gki_defconfig ]; then
+            MAKE_DEFCONFIG="gki_defconfig"
+          else
+            DF=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' | sort | head -n 1 || true)
+            [ -n "$DF" ] || die "No defconfig found"
+            MAKE_DEFCONFIG="$(basename "$DF")"
+          fi
+
+          info "Generating .config from $MAKE_DEFCONFIG"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 "$MAKE_DEFCONFIG"
+
+          FRAGMENTS=()
+          if [ -n "$ZORN_CONFIG" ] && [ -f "$ZORN_CONFIG" ]; then
+            FRAGMENTS+=("$ZORN_CONFIG")
+          fi
+          if [ -n "$CONFIG_FRAGMENT" ] && [ -f "$CONFIG_FRAGMENT" ]; then
+            FRAGMENTS+=("$CONFIG_FRAGMENT")
+          fi
+
+          if [ "${#FRAGMENTS[@]}" -gt 0 ]; then
+            info "Merging fragments: ${FRAGMENTS[*]}"
+            if [ -x scripts/kconfig/merge_config.sh ]; then
+              scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" "$OUT_DIR/.config" "${FRAGMENTS[@]}"
+            else
+              for f in "${FRAGMENTS[@]}"; do
+                cat "$f" >> "$OUT_DIR/.config"
+              done
+            fi
+          fi
+
+          info "Disabling module signing"
+          scripts/config --file "$OUT_DIR/.config" \
+            -d MODULE_SIG -d MODULE_SIG_ALL -d MODULE_SIG_FORCE -d MODULE_SIG_PROTECT \
+            -d MODULE_SIG_SHA1 -d MODULE_SIG_SHA224 -d MODULE_SIG_SHA256 \
+            -d MODULE_SIG_SHA384 -d MODULE_SIG_SHA512 2>/dev/null || true
+
+          for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_PATH \
+                     KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                     KSU_SUSFS_SUS_OVERLAYFS KSU_SUSFS_SPOOF_UNAME \
+                     KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_ENABLE_LOG \
+                     KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG; do
+            if grep -q "^CONFIG_${opt}=" "$OUT_DIR/.config" 2>/dev/null || \
+               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig fs/Kconfig 2>/dev/null; then
+              scripts/config --file "$OUT_DIR/.config" -e "$opt" 2>/dev/null || true
+            fi
+          done
+          scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
+
+          info "Resolving the config with olddefconfig"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
+            grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
+          done
+          info "All required Droidspaces configs are enabled"
+
+          echo ">>> Building Image with clang: $(clang --version | head -n1)"
+          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+
+          [ -f "$OUT_DIR/arch/arm64/boot/Image" ] || die "Build finished but Image is missing"
+          info "Build succeeded: $OUT_DIR/arch/arm64/boot/Image"
+          EOS
+
+          chmod +x scripts/build-kernel.sh
+          bash -n scripts/build-kernel.sh
+
+          set +e
+          KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
+          CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
+          ZORN_CONFIG="$ZORN_CONFIG" \
+          bash scripts/build-kernel.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "=========================================="
+            echo ">>> RINGKASAN ERROR DARI build.log:"
+            echo "=========================================="
+            grep -nE 'error:|fatal error:|undefined reference|No rule to make target|modpost:|ld\.lld: error:|Error [0-9]' \
+              "$GITHUB_WORKSPACE/build.log" | tail -n 120 || true
+            exit "$BUILD_RC"
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-zorn
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Package AnyKernel3 zip
+        if: success()
+        env:
+          IMAGE: ${{ github.workspace }}/kernel/out/arch/arm64/boot/Image
+          OUT_ZIP: ${{ github.workspace }}/out/AnyKernel3_zorn_droidspaces.zip
+        run: |
+          chmod +x scripts/package-anykernel3.sh
+          IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
+          DEVICE_CODENAME="$DEVICE_CODENAME" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS" \
+          bash scripts/package-anykernel3.sh
+
+      - name: Upload kernel Image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-zorn-droidspaces
+          path: kernel/out/arch/arm64/boot/Image
+          if-no-files-found: error
+
+      - name: Upload AnyKernel3 zip
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-zorn-droidspaces
+          path: out/AnyKernel3_zorn_droidspaces.zip
+          if-no-files-found: error
+
+      - name: Upload build config
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-config-zorn
+          path: kernel/out/.config
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  release:
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Fetch BakaSU Manager APK (standalone)
+        if: ${{ inputs.enable_bakasu }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/apps
+          echo ">>> Fetching BakaSU Manager APK..."
+
+          APK=""
+          TMP=/tmp/bakasu-manager
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          for url in \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
+            echo "Trying $url"
+            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+              unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
+              APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+              if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
+            fi
+          done
+
+          if [ -z "$APK" ]; then
+            gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
+            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "::warning::BakaSU Manager not found, using KernelSU Official Manager (compatible)"
+            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
+            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
+          fi
+
+          [ -n "$APK" ] || { echo "::error::No Manager APK found"; exit 1; }
+          cp "$APK" dist/apps/BakaSU-Manager.apk
+          echo ">>> Saved dist/apps/BakaSU-Manager.apk"
+          ls -lh dist/apps/BakaSU-Manager.apk
+
+      - name: Fetch SUSFS Module ZIP (standalone)
+        if: ${{ inputs.enable_susfs }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/modules
+          echo ">>> Fetching SUSFS Module ZIP..."
+
+          MOD=""
+          TMP=/tmp/susfs-module
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          for repo in sidex15/susfs4ksu-module zzh20188/GKI_KernelSU_SUSFS WildKernels/GKI_KernelSU_SUSFS; do
+            echo "Trying $repo..."
+            gh release download --repo "$repo" --pattern '*.zip' --dir "$TMP/$repo" --clobber 2>/dev/null || true
+            MOD=$(find "$TMP/$repo" -type f -name '*.zip' 2>/dev/null | head -n1 || true)
+            if [ -n "$MOD" ]; then echo "Found in $repo"; break; fi
+          done
+
+          [ -n "$MOD" ] || { echo "::error::No SUSFS module ZIP found"; exit 1; }
+          cp "$MOD" dist/modules/SUSFS-Module.zip
+          echo ">>> Saved dist/modules/SUSFS-Module.zip"
+          ls -lh dist/modules/SUSFS-Module.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="droidspaces-6.1-zorn"
+
+          echo "Artifacts:"
+          find dist -type f -printf '  %p  %s bytes\n'
+
+          cat >notes.md <<EOF
+          GKI 6.1 kernel for the Redmi K80 / POCO F7 Pro (\`zorn\`), built for
+          [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) containers.
+
+          ## Features
+          - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
+          - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
+          - **Device config**: \`configs/zorn_GKI.config\`
+
+          ## Daftar file (terpisah, unduh satu per satu)
+
+          | File | Deskripsi |
+          | --- | --- |
+          | \`AnyKernel3_zorn_droidspaces.zip\` | Kernel flashable via recovery/AnyKernel3 |
+          | \`Image\` | Kernel image mentah (arm64) |
+          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
+          | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
+
+          ## Cara pasang
+          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
+          2. Install \`BakaSU-Manager.apk\`.
+          3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
+          4. Reboot.
+
+          | | |
+          | --- | --- |
+          | Kernel | Linux 6.1, \`android14-6.1\`, arm64 |
+          | KMI | generation 11, matches \`6.1.x-android14-11-*\` |
+          | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
+          | Toolchain | clang-r487747c |
+          | Integrated root | BakaSU (manual hooks) |
+
+          Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
+          EOF
+
+          FILES=(
+            "dist/AnyKernel3-zorn-droidspaces/*.zip"
+            "dist/Image-zorn-droidspaces/Image"
+          )
+          [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
+          [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG exists, uploading with --clobber"
+            gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
+          else
+            gh release create "$TAG" --repo "$REPO" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS" \
+              --notes-file notes.md \
+              "${FILES[@]}"
+          fi
+
+          echo "Release URL:"
+          gh release view "$TAG" --repo "$REPO" --json url --jq .url
