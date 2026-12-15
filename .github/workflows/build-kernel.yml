@@ -1,5 +1,9 @@
 name: Build Droidspaces kernel
 
+# Builds an arm64 GKI Image for zorn (Redmi K80 / POCO F7 Pro) with the
+# Droidspaces kABI patch, BakaSU, and SUSFS, and packages it as
+# a flashable AnyKernel3 zip.
+
 on:
   workflow_dispatch:
     inputs:
@@ -12,7 +16,7 @@ on:
         required: false
         default: cnb
       remove_protected_exports:
-        description: Remove the GKI protected-exports list
+        description: Remove the GKI protected-exports list (only if vendor modules fail with EACCES)
         required: false
         type: boolean
         default: false
@@ -22,20 +26,15 @@ on:
         type: boolean
         default: true
       enable_bakasu:
-        description: 'Enable BakaSU (KernelSU variant)'
+        description: Enable BakaSU (KernelSU variant)
         required: false
         type: boolean
         default: true
       enable_susfs:
-        description: 'Enable SUSFS (Root hiding)'
+        description: Enable SUSFS (Root hiding)
         required: false
         type: boolean
         default: true
-      kernel_name_suffix:
-        description: 'Optional suffix for kernel name (leave empty for clean 6.1.x)'
-        required: false
-        type: string
-        default: ''
 
 permissions:
   contents: write
@@ -46,8 +45,8 @@ jobs:
     timeout-minutes: 150
 
     env:
-      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650' }}
-      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'cnb' }}
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/cnmrlin/android_kernel_xiaomi_sm8650.git' }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch || 'lineage-24.0' }}
       DEVICE_CODENAME: zorn
       CLANG_VERSION: r487747c
 
@@ -70,7 +69,10 @@ jobs:
             zip unzip cpio rsync kmod perl python3 python-is-python3 \
             libssl-dev libelf-dev libncurses-dev zlib1g-dev libyaml-dev \
             lz4 zstd device-tree-compiler dwarves
-          pahole --version || { echo "::error::pahole is missing"; exit 1; }
+          pahole --version || {
+            echo "::error::pahole is missing; BTF generation will fail"
+            exit 1
+          }
 
       - name: Fetch clang toolchain
         run: |
@@ -85,11 +87,19 @@ jobs:
             echo "  not available on $ref"
             rm -f clang.tar.gz
           done
-          [ -f clang.tar.gz ] || { echo "::error::Could not download clang"; exit 1; }
+
+          [ -f clang.tar.gz ] || {
+            echo "::error::Could not download clang-${CLANG_VERSION} from any known ref"
+            exit 1
+          }
+
           mkdir -p "$HOME/clang"
           tar -xzf clang.tar.gz -C "$HOME/clang"
           rm -f clang.tar.gz
-          [ -x "$HOME/clang/bin/clang" ] || { echo "::error::clang archive empty"; exit 1; }
+          [ -x "$HOME/clang/bin/clang" ] || {
+            echo "::error::clang-${CLANG_VERSION} archive is empty or not executable"
+            exit 1
+          }
           "$HOME/clang/bin/clang" --version
           echo "$HOME/clang/bin" >>"$GITHUB_PATH"
 
@@ -98,8 +108,14 @@ jobs:
           git clone --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
           cd kernel
           echo "Kernel version: $(make kernelversion)"
-          make kernelversion | grep -q '^6\.1\.' || { echo "::error::Expected a 6.1 kernel"; exit 1; }
+          make kernelversion | grep -q '^6\.1\.' || {
+            echo "::error::Expected a 6.1 kernel, got $(make kernelversion)"
+            exit 1
+          }
 
+      # ──────────────────────────────────────────────────────────────
+      # BakaSU: bersihkan KernelSU lama, lalu pasang BakaSU
+      # ──────────────────────────────────────────────────────────────
       - name: Clean existing KernelSU before BakaSU
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -133,6 +149,9 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
 
+      # ──────────────────────────────────────────────────────────────
+      # SUSFS kernel-side patch (tanpa patch KSU/BakaSU userspace)
+      # ──────────────────────────────────────────────────────────────
       - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
         run: |
@@ -150,28 +169,41 @@ jobs:
             fi
             rm -rf /tmp/susfs4ksu
           done
-          if [ "$CLONED" -ne 1 ]; then echo "::error::Failed to clone susfs4ksu"; exit 1; fi
+          if [ "$CLONED" -ne 1 ]; then
+            echo "::error::Failed to clone susfs4ksu"
+            exit 1
+          fi
 
           KERNEL_COMMON="."
           SUSFS_PATCH=$(find /tmp/susfs4ksu/kernel_patches -maxdepth 2 -type f \
             \( -name '*android14-6.1*.patch' -o -name '50_add_susfs_in_kernel.patch' \) \
             | sort | head -n 1 || true)
           if [ -z "$SUSFS_PATCH" ] || [ ! -f "$SUSFS_PATCH" ]; then
-            echo "::error::SUSFS 6.1 patch not found"; ls -la /tmp/susfs4ksu/kernel_patches || true; exit 1
+            echo "::error::SUSFS 6.1 patch not found"
+            ls -la /tmp/susfs4ksu/kernel_patches || true
+            exit 1
           fi
           echo ">>> Found SUSFS patch: $SUSFS_PATCH"
 
-          [ -d "/tmp/susfs4ksu/kernel_patches/fs" ] && cp -r /tmp/susfs4ksu/kernel_patches/fs/* "$KERNEL_COMMON/fs/" 2>/dev/null || true
-          [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ] && cp -r /tmp/susfs4ksu/kernel_patches/include/linux/* "$KERNEL_COMMON/include/linux/" 2>/dev/null || true
+          [ -d "/tmp/susfs4ksu/kernel_patches/fs" ] && \
+            cp -r /tmp/susfs4ksu/kernel_patches/fs/* "$KERNEL_COMMON/fs/" 2>/dev/null || true
+          [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ] && \
+            cp -r /tmp/susfs4ksu/kernel_patches/include/linux/* "$KERNEL_COMMON/include/linux/" 2>/dev/null || true
 
-          echo ">>> Applying SUSFS patch..."
+          echo ">>> Applying SUSFS kernel patch..."
           cd "$KERNEL_COMMON"
-          patch -p1 --fuzz=3 < "$SUSFS_PATCH" || { echo "::error::SUSFS patch failed to apply"; exit 1; }
+          patch -p1 --fuzz=3 < "$SUSFS_PATCH" || {
+            echo "::error::SUSFS patch failed to apply"
+            exit 1
+          }
           echo ">>> SUSFS patch applied successfully."
 
+          # JANGAN terapkan 10_enable_susfs_for_ksu.patch ke BakaSU:
+          # BakaSU v4.2+ sudah punya dukungan SUSFS inline hook internal.
           cd "$GITHUB_WORKSPACE/kernel"
           DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
           FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
+
           apply_susfs_config() {
             local file="$1"
             [ -f "$file" ] || return 0
@@ -190,6 +222,9 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
 
+      # ──────────────────────────────────────────────────────────────
+      # Perbaikan kompilasi BakaSU
+      # ──────────────────────────────────────────────────────────────
       - name: Fix missing ksu_late_loaded declaration
         if: ${{ inputs.enable_bakasu }}
         run: |
@@ -276,7 +311,9 @@ jobs:
           git config user.email "ci@localhost"
           git config user.name "CI"
           python3 "$GITHUB_WORKSPACE/scripts/fix-tree.py" "$PWD"
-          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' include/linux/sched.h
+          echo "--- resulting task_struct ABI region ---"
+          grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' \
+            include/linux/sched.h
 
       - name: Optionally drop GKI protected exports
         if: ${{ inputs.remove_protected_exports }}
@@ -284,24 +321,6 @@ jobs:
           cd kernel
           ls android/abi_gki_protected_exports_* 2>/dev/null || true
           rm -fv android/abi_gki_protected_exports_*
-
-      - name: Set custom kernel name (clean, no suffix by default)
-        run: |
-          set -e
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          SUFFIX="${{ inputs.kernel_name_suffix }}"
-          # Default: kosong → nama kernel bersih 6.1.x
-          FULL_SUFFIX="${SUFFIX}"
-          if [ -n "$FULL_SUFFIX" ]; then
-            echo ">>> Kernel localversion: -${FULL_SUFFIX}"
-          else
-            echo ">>> Kernel localversion: (none, clean 6.1.x)"
-          fi
-          echo "KERNEL_FULL_SUFFIX=${FULL_SUFFIX}" >> "$GITHUB_ENV"
-          printf "%s" "${FULL_SUFFIX}" > "$GITHUB_WORKSPACE/out/kernel_suffix.txt"
-
-          cd kernel
-          rm -f localversion* 2>/dev/null || true
 
       - name: Build kernel
         env:
@@ -311,6 +330,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Tulis ulang scripts/build-kernel.sh versi bersih agar tidak menolak
+          # BakaSU / SUSFS, namun tetap menjaga seluruh validasi Droidspaces.
           cat > scripts/build-kernel.sh <<'EOS'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -323,9 +344,6 @@ jobs:
           info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
 
           cd "$KERNEL_ROOT"
-
-          rm -f localversion* 2>/dev/null || true
-          rm -f "$OUT_DIR"/localversion* 2>/dev/null || true
 
           KVER="$(make kernelversion)"
           info "Kernel version: $KVER"
@@ -344,17 +362,17 @@ jobs:
           export KBUILD_BUILD_USER="ci"
           export KBUILD_BUILD_HOST="github-actions"
           export KBUILD_BUILD_TIMESTAMP="$(date -u '+%a %b %d %H:%M:%S UTC %Y')"
-          export LOCALVERSION=""
 
-          # Netralkan scripts/setlocalversion
-          cat > scripts/setlocalversion <<'SLV'
-          #!/bin/sh
-          echo ""
-          SLV
-          chmod +x scripts/setlocalversion
+          if [ -f arch/arm64/configs/gki_defconfig ]; then
+            MAKE_DEFCONFIG="gki_defconfig"
+          else
+            DF=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' | sort | head -n 1 || true)
+            [ -n "$DF" ] || die "No defconfig found"
+            MAKE_DEFCONFIG="$(basename "$DF")"
+          fi
 
-          info "Generating .config from gki_defconfig"
-          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= gki_defconfig
+          info "Generating .config from $MAKE_DEFCONFIG"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 "$MAKE_DEFCONFIG"
 
           if [ -n "$CONFIG_FRAGMENT" ] && [ -f "$CONFIG_FRAGMENT" ]; then
             info "Merging Droidspaces fragment: $CONFIG_FRAGMENT"
@@ -377,6 +395,7 @@ jobs:
             -d MODULE_SIG_SHA384 \
             -d MODULE_SIG_SHA512 2>/dev/null || true
 
+          # Pastikan config BakaSU / SUSFS tetap aktif jika diintegrasikan
           for opt in KSU KSU_MANUAL_HOOK KSU_SUSFS KSU_SUSFS_SUS_MOUNT \
                      KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS \
                      KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
@@ -388,35 +407,20 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
-          # LOCALVERSION bersih (tanpa suffix apapun)
-          scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
-          sed -i "/^CONFIG_LOCALVERSION=/d" "$OUT_DIR/.config"
-          echo 'CONFIG_LOCALVERSION=""' >> "$OUT_DIR/.config"
-          sed -i "/^CONFIG_LOCALVERSION_AUTO=/d" "$OUT_DIR/.config"
-          echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$OUT_DIR/.config"
-
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
+          # Verifikasi config wajib Droidspaces
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
           done
           info "All required Droidspaces configs are enabled"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
-          # Jika KERNEL_FULL_SUFFIX kosong → LOCALVERSION=""
-          # Jika ada suffix → LOCALVERSION="-SUFFIX"
-          LV=""
-          if [ -n "${KERNEL_FULL_SUFFIX:-}" ]; then
-            LV="-${KERNEL_FULL_SUFFIX}"
-          fi
-          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            LOCALVERSION="${LV}" \
-            Image
+          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
 
           [ -f "$OUT_DIR/arch/arm64/boot/Image" ] || die "Build finished but Image is missing"
           info "Build succeeded: $OUT_DIR/arch/arm64/boot/Image"
-          info "Final release: $(cat "$OUT_DIR/include/config/kernel.release" 2>/dev/null || echo unknown)"
           EOS
 
           chmod +x scripts/build-kernel.sh
@@ -424,7 +428,6 @@ jobs:
 
           KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
           CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
-          KERNEL_FULL_SUFFIX="${KERNEL_FULL_SUFFIX}" \
           bash scripts/build-kernel.sh
 
       - name: Package AnyKernel3 zip
@@ -433,11 +436,9 @@ jobs:
           OUT_ZIP: ${{ github.workspace }}/out/AnyKernel3_zorn_droidspaces.zip
         run: |
           chmod +x scripts/package-anykernel3.sh
-          KS="Droidspaces (6.1)"
-          [ -n "${KERNEL_FULL_SUFFIX:-}" ] && KS="Droidspaces (6.1) ${KERNEL_FULL_SUFFIX}"
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="$KS" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -452,13 +453,6 @@ jobs:
         with:
           name: AnyKernel3-zorn-droidspaces
           path: out/AnyKernel3_zorn_droidspaces.zip
-          if-no-files-found: error
-
-      - name: Upload kernel meta
-        uses: actions/upload-artifact@v4
-        with:
-          name: kernel-meta
-          path: out/kernel_suffix.txt
           if-no-files-found: error
 
       - name: Upload build config
@@ -480,6 +474,7 @@ jobs:
           path: dist
 
       - name: Fetch BakaSU Manager APK (standalone)
+        if: ${{ inputs.enable_bakasu }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -519,6 +514,7 @@ jobs:
           ls -lh dist/apps/BakaSU-Manager.apk
 
       - name: Fetch SUSFS Module ZIP (standalone)
+        if: ${{ inputs.enable_susfs }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -548,30 +544,18 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          FULL_SUFFIX=$(cat dist/kernel-meta/kernel_suffix.txt 2>/dev/null || true)
-          FULL_SUFFIX=$(echo "$FULL_SUFFIX" | tr -d '\r\n')
+          TAG="droidspaces-6.1-zorn"
 
-          if [ -n "$FULL_SUFFIX" ]; then
-            TAG="droidspaces-6.1-zorn-${FULL_SUFFIX}"
-            TITLE="Droidspaces (6.1, zorn) ${FULL_SUFFIX}"
-            LV_NOTE="-${FULL_SUFFIX}"
-          else
-            TAG="droidspaces-6.1-zorn"
-            TITLE="Droidspaces (6.1, zorn)"
-            LV_NOTE="(none, clean 6.1.x)"
-          fi
-          TAG=$(echo "$TAG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g')
-
-          echo "Artifacts to upload:"
+          echo "Artifacts:"
           find dist -type f -printf '  %p  %s bytes\n'
 
           cat >notes.md <<EOF
-          GKI 6.1 kernel untuk Redmi K80 / POCO F7 Pro (\`zorn\`).
+          GKI 6.1 kernel for the Redmi K80 / POCO F7 Pro (\`zorn\`), built for
+          [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) containers.
 
-          ## Fitur
+          ## Features
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
-          - **Kernel localversion**: ${LV_NOTE}
 
           ## Daftar file (terpisah, unduh satu per satu)
 
@@ -590,29 +574,30 @@ jobs:
 
           | | |
           | --- | --- |
-          | Kernel | Linux 6.1, arm64 |
-          | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
+          | Kernel | Linux 6.1, \`android14-6.1\`, arm64 |
+          | KMI | generation 11, matches \`6.1.x-android14-11-*\` |
+          | Source | \`${KERNEL_REPO:-cnmrlin/android_kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
-          | Integrated root | BakaSU |
+          | Integrated root | BakaSU (manual hooks) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
 
+          FILES=(
+            "dist/AnyKernel3-zorn-droidspaces/*.zip"
+            "dist/Image-zorn-droidspaces/Image"
+          )
+          [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
+          [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
+
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG exists, uploading with --clobber"
-            gh release upload "$TAG" --repo "$REPO" --clobber \
-              dist/AnyKernel3-zorn-droidspaces/*.zip \
-              dist/Image-zorn-droidspaces/Image \
-              dist/apps/BakaSU-Manager.apk \
-              dist/modules/SUSFS-Module.zip
+            gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "$TITLE" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS" \
               --notes-file notes.md \
-              dist/AnyKernel3-zorn-droidspaces/*.zip \
-              dist/Image-zorn-droidspaces/Image \
-              dist/apps/BakaSU-Manager.apk \
-              dist/modules/SUSFS-Module.zip
+              "${FILES[@]}"
           fi
 
           echo "Release URL:"
