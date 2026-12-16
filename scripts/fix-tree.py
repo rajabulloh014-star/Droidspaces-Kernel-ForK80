@@ -62,7 +62,7 @@ def fix_kernel_release_suffix(root: Path) -> None:
     if ending is None:
         die("Unexpected scripts/setlocalversion ending; cannot append -Predator-Apex safely")
     script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
-    info("Appended -predatoros after the complete kernel release string")
+    info("Appended -Predator-Apex after the complete kernel release string")
 
 
 def fix_extract_cert(root: Path) -> None:
