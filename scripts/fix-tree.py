@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Give this kernel tree ABI-safe CONFIG_SYSVIPC support and an Predator-Apex suffix.
+Give this kernel tree ABI-safe CONFIG_SYSVIPC support and a Predator-Apex suffix.
 
 What this does
 --------------
@@ -49,20 +49,54 @@ def info(msg: str) -> None:
 
 
 def fix_kernel_release_suffix(root: Path) -> None:
-    """Append branding after Android, SCM and build-number version fields."""
+    """Strip any -g<sha>/-dirty suffix from $res, then append -Predator-Apex.
+
+    Why strip here instead of relying on CONFIG_LOCALVERSION_AUTO=n
+    -----------------------------------------------------------------
+    Some vendor/LineageOS trees ship a `scripts/setlocalversion` that does
+    not honour CONFIG_LOCALVERSION_AUTO and always runs scm_version(), so
+    even with LOCALVERSION_AUTO=n the release still ends up as
+    `6.1.194-ge8a301fda791-dirty`. The build script also cannot rely on
+    patching .config early, because `make kernelrelease` re-runs the script
+    and .config may be re-resolved by `olddefconfig`.
+
+    Doing the strip at the exact place the string is emitted makes the
+    fix robust regardless of config plumbing:
+
+        res="$(printf "%s" "$res" | sed -E "s/-g[0-9a-f]{7,}//g; s/-dirty//g")"
+        echo "${res}-Predator-Apex"
+
+    - s/-g[0-9a-f]{7,}//g   removes -g<sha> (also matches -ge8a301fda791)
+    - s/-dirty//g           removes -dirty
+    Both with /g in case they appear more than once.
+    """
     script = root / "scripts/setlocalversion"
     if not script.is_file():
         die(f"Missing kernel version generator: {script}")
     data = script.read_bytes()
-    branded_line = b'echo "${res}-Predator-Apex"'
-    if data.rstrip(b"\r\n").splitlines()[-1:] == [branded_line]:
-        info("Kernel release already ends with -Predator-Apex")
+
+    # Idempotency: already branded means the strip was applied too.
+    if b"Predator-Apex" in data:
+        info("Kernel release already ends with -Predator-Apex (strip applied)")
         return
+
+    # Anchor on the final `echo "$res"` line. Trees that use
+    # `echo "${res}-Predatoros"` or similar will fail here loudly, which
+    # is the right behaviour - they need manual review.
     ending = re.search(rb'(?m)^echo "\$res"(?P<eol>(?:\r?\n)*)\Z', data)
     if ending is None:
-        die("Unexpected scripts/setlocalversion ending; cannot append -Predator-Apex safely")
-    script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
-    info("Appended -Predator-Apex after the complete kernel release string")
+        die(
+            "Unexpected scripts/setlocalversion ending; cannot append "
+            "-Predator-Apex safely. Inspect the last lines of the file."
+        )
+
+    new_block = (
+        b'res="$(printf "%s" "$res" | sed -E "s/-g[0-9a-f]{7,}//g; s/-dirty//g")"\n'
+        b'echo "${res}-Predator-Apex"'
+    )
+
+    script.write_bytes(data[: ending.start()] + new_block + ending.group("eol"))
+    info("Stripped -g<sha>/-dirty and appended -Predator-Apex in setlocalversion")
 
 
 def fix_extract_cert(root: Path) -> None:
@@ -107,8 +141,6 @@ def fix_extract_cert(root: Path) -> None:
         print("\n[INFO] certs/extract-cert.c not present, skipping the OpenSSL fix")
         return
 
-    # Line-based, so a trailing space on a directive cannot defeat the match.
-    # newline="" keeps the file's own CRLF/LF in the strings being edited.
     with src.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
         raw = fh.read()
     lines = raw.split("\n")
@@ -117,8 +149,6 @@ def fix_extract_cert(root: Path) -> None:
         print("\n[INFO] extract-cert.c already carries the OpenSSL 3 guard")
         return
 
-    # Locate the BoringSSL guard, then its #else. Anchoring on that guard means
-    # this cannot land on an unrelated #else elsewhere in the file.
     anchor = None
     for i, line in enumerate(lines):
         if line.strip() == "#ifdef OPENSSL_IS_BORINGSSL":
@@ -135,14 +165,6 @@ def fix_extract_cert(root: Path) -> None:
     if else_idx is None:
         die("certs/extract-cert.c: no #else after the BoringSSL guard.")
 
-    # Keep the original indentation of the #else so the diff stays tidy.
-    #
-    # The condition is `defined(USE_PKCS11_ENGINE)`, not
-    # `!defined(USE_PKCS11_ENGINE)`: the block that follows is the ENGINE
-    # implementation, so it must be included when USE_PKCS11_ENGINE is defined
-    # and skipped when it is not. Getting this inverted compiles the ENGINE code
-    # on OpenSSL 3.x, which is exactly the failing case. A minimal repro caught
-    # that; the condition is the whole fix, so it is spelled out here.
     indent = lines[else_idx][: len(lines[else_idx]) - len(lines[else_idx].lstrip())]
     lines[else_idx] = f"{indent}#elif defined(USE_PKCS11_ENGINE)"
     lines[else_idx + 1 : else_idx + 1] = [
@@ -154,9 +176,6 @@ def fix_extract_cert(root: Path) -> None:
     with src.open("w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
         fh.write(text)
 
-    # Verify every reference to key_pass is unreachable on OpenSSL 3.x, which is
-    # the property that actually matters. Checking for the guard text alone
-    # would not have caught the inverted condition that broke the first attempt.
     check = "\n".join(
         src.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
     )
@@ -192,27 +211,12 @@ def fix_extract_cert(root: Path) -> None:
 
 
 def verify_extract_cert(src: Path) -> None:
-    """Prove the fix with a real preprocessor run, when a compiler is available.
-
-    The property that matters is behavioural, not textual: with
-    USE_PKCS11_ENGINE undefined (OpenSSL 3.x) no reference to key_pass may
-    survive preprocessing, and with it defined (OpenSSL 1.1 PKCS#11 signing) the
-    ENGINE block must still be there.
-
-    An earlier attempt at this fix had the #elif condition inverted, which
-    compiled the ENGINE block precisely on the OpenSSL version that cannot
-    support it. A textual check for the guard passed anyway; only preprocessing
-    catches that class of mistake, so it is worth doing whenever we can.
-    """
+    """Prove the fix with a real preprocessor run, when a compiler is available."""
     cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
     if not cc:
         print("[INFO] no host compiler found, skipping the preprocessor check")
         return
 
-    # Try the real headers first. If they are not present (a bare CI checkout
-    # usually has libssl-dev, a dev container may not), fall back to a stub tree
-    # whose only job is to define OPENSSL_VERSION_MAJOR, which is what makes a
-    # header set look like OpenSSL 3.
     def run(extra: list[str]) -> str | None:
         for inc in ([], ["-I", str(build_openssl_stub(src.parent.parent))]):
             r = subprocess.run(
@@ -222,12 +226,8 @@ def verify_extract_cert(src: Path) -> None:
                 errors="replace",
             )
             if r.returncode == 0:
-                # Drop preprocessor line markers and any '#' directives that
-                # survive, so only compiled code is counted.
                 return "\n".join(
-                    l
-                    for l in r.stdout.splitlines()
-                    if not l.lstrip().startswith("#")
+                    l for l in r.stdout.splitlines() if not l.lstrip().startswith("#")
                 )
         return None
 
@@ -255,18 +255,11 @@ def verify_extract_cert(src: Path) -> None:
 
 
 def build_openssl_stub(root: Path) -> Path:
-    """Create a minimal OpenSSL 3 header stub, only if real headers are absent.
-
-    extract-cert.c includes bio.h, pem.h, err.h and engine.h. The stub only needs
-    to exist so preprocessing can proceed; the symbol under test, key_pass, is
-    declared in the source file itself and does not come from OpenSSL.
-    """
+    """Create a minimal OpenSSL 3 header stub, only if real headers are absent."""
     stub = root / ".openssl-stub"
     inc = stub / "openssl"
     if not (inc / "opensslv.h").is_file():
         inc.mkdir(parents=True, exist_ok=True)
-        # Defining OPENSSL_VERSION_MAJOR is the whole point: it is defined only
-        # by OpenSSL 3.x, so this makes the tree look like OpenSSL 3.
         (inc / "opensslv.h").write_text(
             "#define OPENSSL_VERSION_MAJOR 3\n"
             "#define OPENSSL_VERSION_NUMBER 0x30000000L\n"
@@ -292,8 +285,6 @@ def main() -> None:
     fix_extract_cert(root)
     verify_extract_cert(root / "certs/extract-cert.c")
 
-    # Bytes, not text: this keeps CRLF/LF exactly as the tree has it, so the
-    # edit behaves identically on a Linux runner and a Windows checkout.
     data = sched.read_bytes()
     text = data.decode("utf-8", errors="surrogateescape")
 
@@ -301,8 +292,6 @@ def main() -> None:
         info("sysvsem already lives in an ABI reserve slot; nothing to do")
         return
 
-    # --- 1. Remove the unconditional fields from task_struct ---------------
-    # Match the two declarations together, keeping their leading whitespace.
     field_re = re.compile(
         r"(?P<indent>[ \t]*)struct[ \t]+sysv_sem[ \t]+sysvsem[ \t]*;[ \t]*\r?\n"
         r"(?P=indent)struct[ \t]+sysv_shm[ \t]+sysvshm[ \t]*;"
@@ -324,7 +313,6 @@ def main() -> None:
     text = text[: m.start()] + replacement + text[m.end() :]
     info("Removed the unconditional sysvsem/sysvshm fields from task_struct")
 
-    # --- 2. Find the free ABI reserve slots --------------------------------
     used = set()
     for n in range(1, 9):
         if re.search(rf"ANDROID_KABI_USE\(\s*{n}\s*,", text):
@@ -344,9 +332,6 @@ def main() -> None:
     a, b, c = triple
     info(f"Using ABI reserve slots {a}/{b}/{c}")
 
-    # --- 3. Replace those three reserve lines ------------------------------
-    # Anchor on the first consumed slot and require the run to be contiguous,
-    # so a surprising layout fails loudly instead of producing a broken struct.
     slot_line = re.compile(
         r"(?P<indent>[ \t]*)ANDROID_KABI_RESERVE\(\s*(?P<num>\d+)\s*\)[ \t]*;"
         r"(?P<eol>\r?\n)"
@@ -365,8 +350,6 @@ def main() -> None:
             "The reserve slots are not a contiguous run starting at "
             f"{a}; found {[m.group('num') for m in run]}. Refusing to guess."
         )
-    if run[0].start() != run[2].end() - len(run[2].group(0)):
-        pass  # contiguity already checked via numbering
 
     indent = run[0].group("indent")
     eol = run[0].group("eol")
@@ -389,7 +372,6 @@ def main() -> None:
 
     sched.write_bytes(text.encode("utf-8", errors="surrogateescape"))
 
-    # --- 4. Verify ---------------------------------------------------------
     after = sched.read_bytes().decode("utf-8", errors="surrogateescape")
     if not re.search(r"ANDROID_KABI_USE\(\d+, struct sysv_sem sysvsem\)", after):
         die("Verification failed: sysvsem is not in a reserve slot.")
