@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Give this kernel tree ABI-safe CONFIG_SYSVIPC support and an nbkernel suffix.
+Give this kernel tree ABI-safe CONFIG_SYSVIPC support and an predatoros suffix.
 
 What this does
 --------------
