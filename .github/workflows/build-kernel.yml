@@ -567,6 +567,8 @@ jobs:
           echo "--- resulting task_struct ABI region ---"
           grep -nE 'ANDROID_KABI_USE\([0-9]+, struct sysv_sem|struct sysv_shm sysvshm' \
             include/linux/sched.h
+          echo "--- setlocalversion tail ---"
+          tail -n 5 scripts/setlocalversion
 
       - name: Optionally drop GKI protected exports
         if: ${{ inputs.remove_protected_exports }}
@@ -609,6 +611,10 @@ jobs:
           grep -q 'sysvshm' include/linux/sched.h \
             || die "sysvshm missing from include/linux/sched.h"
           info "sysvsem/sysvshm are in the ABI reserve slots"
+
+          info "Verifying setlocalversion has been patched by fix-tree.py"
+          grep -q 'Predator-Apex' scripts/setlocalversion \
+            || die "setlocalversion was not patched; -Predator-Apex missing"
 
           mkdir -p "$OUT_DIR"
           export PATH="$HOME/clang/bin:$PATH"
@@ -664,14 +670,12 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
-          # >>> Bersihkan suffix git-hash + -dirty, tapi PERTAHANKAN CONFIG_LOCALVERSION (mis. -Predator-Apex) <<<
-          info "Disabling CONFIG_LOCALVERSION_AUTO (keep CONFIG_LOCALVERSION / -Predator-Apex intact)"
+          info "Disabling CONFIG_LOCALVERSION_AUTO (belt-and-suspenders; strip done in setlocalversion)"
           scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
 
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          # Jaga-jaga kalau defconfig/fragment mengaktifkan ulang LOCALVERSION_AUTO
           if grep -q '^CONFIG_LOCALVERSION_AUTO=y' "$OUT_DIR/.config"; then
             info "LOCALVERSION_AUTO re-enabled; forcing disable again"
             sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$OUT_DIR/.config"
@@ -679,15 +683,12 @@ jobs:
             make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           fi
 
-          grep -q '^CONFIG_LOCALVERSION_AUTO=y' "$OUT_DIR/.config" \
-            && die "Failed to disable CONFIG_LOCALVERSION_AUTO"
-          info "CONFIG_LOCALVERSION_AUTO is disabled"
-
-          # Pastikan CONFIG_LOCALVERSION tetap ada (biar suffix -Predator-Apex tidak hilang)
-          if grep -q '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config"; then
-            info "CONFIG_LOCALVERSION = $(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -1)"
+          LV_LINE=$(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -1 || true)
+          if [ -n "$LV_LINE" ]; then
+            LV_VAL="${LV_LINE#CONFIG_LOCALVERSION=}"
+            info "CONFIG_LOCALVERSION=${LV_VAL}"
           else
-            info "CONFIG_LOCALVERSION tidak diset (versi polos, tanpa suffix)"
+            info "CONFIG_LOCALVERSION tidak diset"
           fi
 
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
@@ -695,13 +696,18 @@ jobs:
           done
           info "All required Droidspaces configs are enabled"
 
-          # Verifikasi string versi final SEBELUM build
+          # Verifikasi kernelrelease sebelum build. Strip sudah dilakukan di
+          # scripts/setlocalversion (dipatch oleh fix-tree.py), jadi hasilnya
+          # harus 6.1.194-Predator-Apex tanpa -g<sha>/-dirty.
           KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
           info "Final kernel release string: $KREL"
           if echo "$KREL" | grep -qE '(-dirty|-g[0-9a-f]{7,})'; then
             die "Kernel release masih ada suffix git-hash/dirty: $KREL"
           fi
-          info "Kernel release bersih (tanpa -g<sha> / -dirty)"
+          if ! echo "$KREL" | grep -q 'Predator-Apex'; then
+            die "Kernel release tidak mengandung -Predator-Apex: $KREL"
+          fi
+          info "Kernel release bersih dengan brand -Predator-Apex"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
@@ -747,7 +753,7 @@ jobs:
           chmod +x scripts/package-anykernel3.sh
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS Predator-Apex" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -869,7 +875,7 @@ jobs:
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
-          - **Clean version string**: \`CONFIG_LOCALVERSION_AUTO=n\` (tanpa \`-g<sha>\` / \`-dirty\`, suffix \`-Predator-Apex\` tetap)
+          - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` dilakukan di \`scripts/setlocalversion\`, brand \`-Predator-Apex\` ditambahkan di sana juga.
 
           ## Daftar file (terpisah, unduh satu per satu)
 
@@ -893,7 +899,7 @@ jobs:
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
           | Integrated root | BakaSU (manual hooks) |
-          | Version string | Clean (LOCALVERSION_AUTO disabled, LOCALVERSION kept) |
+          | Version string | \`6.1.x-Predator-Apex\` (tanpa \`-g<sha>\` / \`-dirty\`) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
@@ -910,7 +916,7 @@ jobs:
             gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS Predator-Apex" \
               --notes-file notes.md \
               "${FILES[@]}"
           fi
