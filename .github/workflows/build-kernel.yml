@@ -287,7 +287,6 @@ jobs:
           p = Path("fs/exec.c")
           text = p.read_text(errors="ignore")
 
-          # Precise pattern checks (bukan substring)
           have_execveat_call = "ksu_handle_execveat(&fd" in text
           have_post_call = "ksu_handle_post_execveat(&fd" in text
           have_execveat_extern = "extern int ksu_handle_execveat(" in text
@@ -358,7 +357,7 @@ jobs:
               decl_block = "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n" + "\n".join(decls) + "\n#endif\n"
               return text[:insert_at] + decl_block + text[insert_at:]
 
-          # faccessat (precise: pakai &dfd)
+          # faccessat
           p = Path("fs/open.c")
           text = p.read_text(errors="ignore")
           if "ksu_handle_faccessat(&dfd" in text:
@@ -665,13 +664,44 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
+          # >>> Bersihkan suffix git-hash + -dirty, tapi PERTAHANKAN CONFIG_LOCALVERSION (mis. -Predator-Apex) <<<
+          info "Disabling CONFIG_LOCALVERSION_AUTO (keep CONFIG_LOCALVERSION / -Predator-Apex intact)"
+          scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
+
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          # Jaga-jaga kalau defconfig/fragment mengaktifkan ulang LOCALVERSION_AUTO
+          if grep -q '^CONFIG_LOCALVERSION_AUTO=y' "$OUT_DIR/.config"; then
+            info "LOCALVERSION_AUTO re-enabled; forcing disable again"
+            sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$OUT_DIR/.config"
+            scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
+            make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          fi
+
+          grep -q '^CONFIG_LOCALVERSION_AUTO=y' "$OUT_DIR/.config" \
+            && die "Failed to disable CONFIG_LOCALVERSION_AUTO"
+          info "CONFIG_LOCALVERSION_AUTO is disabled"
+
+          # Pastikan CONFIG_LOCALVERSION tetap ada (biar suffix -Predator-Apex tidak hilang)
+          if grep -q '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config"; then
+            info "CONFIG_LOCALVERSION = $(grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config" | head -1)"
+          else
+            info "CONFIG_LOCALVERSION tidak diset (versi polos, tanpa suffix)"
+          fi
 
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
             grep -q "^CONFIG_${c}=y" "$OUT_DIR/.config" || die "Required config CONFIG_${c} is not enabled"
           done
           info "All required Droidspaces configs are enabled"
+
+          # Verifikasi string versi final SEBELUM build
+          KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
+          info "Final kernel release string: $KREL"
+          if echo "$KREL" | grep -qE '(-dirty|-g[0-9a-f]{7,})'; then
+            die "Kernel release masih ada suffix git-hash/dirty: $KREL"
+          fi
+          info "Kernel release bersih (tanpa -g<sha> / -dirty)"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
@@ -839,6 +869,7 @@ jobs:
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
+          - **Clean version string**: \`CONFIG_LOCALVERSION_AUTO=n\` (tanpa \`-g<sha>\` / \`-dirty\`, suffix \`-Predator-Apex\` tetap)
 
           ## Daftar file (terpisah, unduh satu per satu)
 
@@ -862,6 +893,7 @@ jobs:
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
           | Integrated root | BakaSU (manual hooks) |
+          | Version string | Clean (LOCALVERSION_AUTO disabled, LOCALVERSION kept) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
