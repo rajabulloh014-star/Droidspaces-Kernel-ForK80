@@ -6,11 +6,11 @@ on:
       kernel_repo:
         description: Kernel source repository
         required: false
-        default: https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650.git
+        default: https://github.com/FPA-Development/android_kernel_xiaomi_sm8650
       kernel_branch:
         description: Kernel source branch
         required: false
-        default: cnb
+        default: lineage-24.0
       remove_protected_exports:
         description: Remove the GKI protected-exports list
         required: false
