@@ -54,15 +54,15 @@ def fix_kernel_release_suffix(root: Path) -> None:
     if not script.is_file():
         die(f"Missing kernel version generator: {script}")
     data = script.read_bytes()
-    branded_line = b'echo "${res}-nbkernel"'
+    branded_line = b'echo "${res}-Predatoros"'
     if data.rstrip(b"\r\n").splitlines()[-1:] == [branded_line]:
-        info("Kernel release already ends with -Bgstkernel")
+        info("Kernel release already ends with -predatoros")
         return
     ending = re.search(rb'(?m)^echo "\$res"(?P<eol>(?:\r?\n)*)\Z', data)
     if ending is None:
         die("Unexpected scripts/setlocalversion ending; cannot append -nbkernel safely")
     script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
-    info("Appended -Bgstkernel after the complete kernel release string")
+    info("Appended -predatoros after the complete kernel release string")
 
 
 def fix_extract_cert(root: Path) -> None:
