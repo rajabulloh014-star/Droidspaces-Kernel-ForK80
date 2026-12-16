@@ -60,7 +60,7 @@ def fix_kernel_release_suffix(root: Path) -> None:
         return
     ending = re.search(rb'(?m)^echo "\$res"(?P<eol>(?:\r?\n)*)\Z', data)
     if ending is None:
-        die("Unexpected scripts/setlocalversion ending; cannot append -nbkernel safely")
+        die("Unexpected scripts/setlocalversion ending; cannot append -predatoros safely")
     script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
     info("Appended -predatoros after the complete kernel release string")
 
