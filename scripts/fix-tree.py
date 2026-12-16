@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Give this kernel tree ABI-safe CONFIG_SYSVIPC support and an predatoros suffix.
+Give this kernel tree ABI-safe CONFIG_SYSVIPC support and an Predator-Apex suffix.
 
 What this does
 --------------
@@ -54,13 +54,13 @@ def fix_kernel_release_suffix(root: Path) -> None:
     if not script.is_file():
         die(f"Missing kernel version generator: {script}")
     data = script.read_bytes()
-    branded_line = b'echo "${res}-Predatoros"'
+    branded_line = b'echo "${res}-Predator-Apex"'
     if data.rstrip(b"\r\n").splitlines()[-1:] == [branded_line]:
-        info("Kernel release already ends with -predatoros")
+        info("Kernel release already ends with -Predator-Apex")
         return
     ending = re.search(rb'(?m)^echo "\$res"(?P<eol>(?:\r?\n)*)\Z', data)
     if ending is None:
-        die("Unexpected scripts/setlocalversion ending; cannot append -predatoros safely")
+        die("Unexpected scripts/setlocalversion ending; cannot append -Predator-Apex safely")
     script.write_bytes(data[: ending.start()] + branded_line + ending.group("eol"))
     info("Appended -predatoros after the complete kernel release string")
 
