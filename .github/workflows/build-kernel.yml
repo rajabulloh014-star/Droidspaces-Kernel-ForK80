@@ -31,6 +31,11 @@ on:
         required: false
         type: boolean
         default: true
+      enable_nomount:
+        description: 'Enable NoMount (VFS path redirection)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -231,6 +236,36 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
+
+      - name: Integrate NoMount
+        if: ${{ inputs.enable_nomount }}
+        run: |
+          set -e
+          cd kernel
+          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
+          ZORN_CFG="$GITHUB_WORKSPACE/configs/zorn_GKI.config"
+
+          echo ">>> Integrating NoMount (maxsteeel/nomount)..."
+          curl -LSsf "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -
+
+          # Add CONFIG_NOMOUNT=y to defconfig and fragments so olddefconfig picks it up
+          apply_nomount_config() {
+            local file="$1"
+            [ -f "$file" ] || return 0
+            echo ">>> Enabling NoMount in $file"
+            sed -i '/^CONFIG_NOMOUNT=/d' "$file"
+            echo "CONFIG_NOMOUNT=y" >> "$file"
+          }
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
+          [ -n "$DEFCONFIG" ] && apply_nomount_config "$DEFCONFIG"
+          [ -f "$FRAGMENT" ] && apply_nomount_config "$FRAGMENT"
+          [ -f "$ZORN_CFG" ] && apply_nomount_config "$ZORN_CFG"
+
+          echo ">>> Verifying NoMount integration..."
+          grep -q 'nomount' fs/Makefile || { echo "::error::fs/Makefile missing nomount entry"; exit 1; }
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || { echo "::error::fs/Kconfig missing nomount source"; exit 1; }
+          [ -L fs/nomount ] || [ -d fs/nomount ] || { echo "::error::fs/nomount missing"; exit 1; }
+          echo ">>> NoMount integration OK"
 
       - name: Add manual ksu_handle_setresuid hook
         if: ${{ inputs.enable_bakasu }}
@@ -583,6 +618,7 @@ jobs:
           ZORN_CONFIG: ${{ github.workspace }}/configs/zorn_GKI.config
           KERNEL_ROOT: ${{ github.workspace }}/kernel
           OUT_DIR: ${{ github.workspace }}/kernel/out
+          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
         run: |
           set -euo pipefail
 
@@ -594,6 +630,7 @@ jobs:
           OUT_DIR="${OUT_DIR:-$KERNEL_ROOT/out}"
           CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}"
           ZORN_CONFIG="${ZORN_CONFIG:-}"
+          ENABLE_NOMOUNT="${ENABLE_NOMOUNT:-true}"
 
           die() { printf '\n\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
           info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
@@ -670,6 +707,11 @@ jobs:
           done
           scripts/config --file "$OUT_DIR/.config" -d KSU_SUSFS_SUS_SU 2>/dev/null || true
 
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then
+            info "Enabling CONFIG_NOMOUNT"
+            scripts/config --file "$OUT_DIR/.config" -e NOMOUNT 2>/dev/null || true
+          fi
+
           info "Disabling CONFIG_LOCALVERSION_AUTO (belt-and-suspenders; strip done in setlocalversion)"
           scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
 
@@ -696,9 +738,12 @@ jobs:
           done
           info "All required Droidspaces configs are enabled"
 
-          # Verifikasi kernelrelease sebelum build. Strip sudah dilakukan di
-          # scripts/setlocalversion (dipatch oleh fix-tree.py), jadi hasilnya
-          # harus 6.1.194-Predator-Apex tanpa -g<sha>/-dirty.
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then
+            grep -q '^CONFIG_NOMOUNT=y' "$OUT_DIR/.config" || die "CONFIG_NOMOUNT=y not found in .config"
+            info "CONFIG_NOMOUNT is enabled"
+          fi
+
+          # Verifikasi kernelrelease sebelum build
           KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
           info "Final kernel release string: $KREL"
           if echo "$KREL" | grep -qE '(-dirty|-g[0-9a-f]{7,})'; then
@@ -723,6 +768,7 @@ jobs:
           KERNEL_ROOT="$KERNEL_ROOT" OUT_DIR="$OUT_DIR" \
           CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
           ZORN_CONFIG="$ZORN_CONFIG" \
+          ENABLE_NOMOUNT="$ENABLE_NOMOUNT" \
           bash scripts/build-kernel.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           BUILD_RC=${PIPESTATUS[0]}
           set -e
@@ -753,7 +799,7 @@ jobs:
           chmod +x scripts/package-anykernel3.sh
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS Predator-Apex" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS NoMount Predator-Apex" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -856,6 +902,41 @@ jobs:
           echo ">>> Saved dist/modules/SUSFS-Module.zip"
           ls -lh dist/modules/SUSFS-Module.zip
 
+      - name: Fetch NoMount Metamodule ZIP (standalone)
+        if: ${{ inputs.enable_nomount }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/modules
+          echo ">>> Fetching NoMount Metamodule ZIP..."
+
+          MOD=""
+          TMP=/tmp/nomount-module
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          for url in \
+            "https://nightly.link/maxsteeel/nomount/workflows/build/dev/NoMount-metamodule-dev.zip"; do
+            echo "Trying $url"
+            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+              MOD=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
+              if [ -n "$MOD" ]; then echo "Found via nightly.link"; break; fi
+            fi
+          done
+
+          if [ -z "$MOD" ]; then
+            gh release download --repo maxsteeel/nomount --pattern '*metamodule*.zip' --dir "$TMP/rel" --clobber 2>/dev/null || true
+            MOD=$(find "$TMP/rel" -type f -name '*.zip' 2>/dev/null | head -n1 || true)
+          fi
+
+          if [ -z "$MOD" ]; then
+            echo "::warning::NoMount metamodule ZIP not found; skipping"
+          else
+            cp "$MOD" dist/modules/NoMount-Metamodule.zip
+            echo ">>> Saved dist/modules/NoMount-Metamodule.zip"
+            ls -lh dist/modules/NoMount-Metamodule.zip
+          fi
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -874,6 +955,7 @@ jobs:
           ## Features
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
+          - **NoMount**: ${{ inputs.enable_nomount && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
           - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` dilakukan di \`scripts/setlocalversion\`, brand \`-Predator-Apex\` ditambahkan di sana juga.
 
@@ -885,12 +967,14 @@ jobs:
           | \`Image\` | Kernel image mentah (arm64) |
           | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
           | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
+          | \`NoMount-Metamodule.zip\` | Metamodule NoMount untuk manajer BakaSU/KernelSU |
 
           ## Cara pasang
           1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
           2. Install \`BakaSU-Manager.apk\`.
           3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
-          4. Reboot.
+          4. Flash \`NoMount-Metamodule.zip\` sebagai modul (jika tersedia).
+          5. Reboot.
 
           | | |
           | --- | --- |
@@ -899,6 +983,7 @@ jobs:
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
           | Integrated root | BakaSU (manual hooks) |
+          | Integrated hiding | SUSFS + NoMount |
           | Version string | \`6.1.x-Predator-Apex\` (tanpa \`-g<sha>\` / \`-dirty\`) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
@@ -910,13 +995,14 @@ jobs:
           )
           [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
           [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
+          [ -f "dist/modules/NoMount-Metamodule.zip" ] && FILES+=("dist/modules/NoMount-Metamodule.zip")
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG exists, uploading with --clobber"
             gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS Predator-Apex" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS+NoMount Predator-Apex" \
               --notes-file notes.md \
               "${FILES[@]}"
           fi
