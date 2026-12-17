@@ -174,7 +174,7 @@ jobs:
           set -e
           cd kernel
           echo ">>> Integrating KernelSU Next..."
-          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
 
           if [ ! -d drivers/kernelsu ] && [ ! -d KernelSU-Next ]; then
             echo "::error::KernelSU Next integration did not create drivers/kernelsu or KernelSU-Next"
@@ -1001,12 +1001,12 @@ jobs:
           path: bakasu/manager/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
-      - name: Build KernelSU Next ksud (arm64)
+      - name: Clone KernelSU Next and Build ksud (arm64)
         if: ${{ inputs.enable_kernelsu_next }}
         run: |
           set -e
-          echo ">>> Cloning KernelSU-Next repository..."
-          git clone --depth 1 --branch next https://github.com/KernelSU-Next/KernelSU-Next.git kernelsu-next
+          echo ">>> Cloning KernelSU-Next repository (branch: dev)..."
+          git clone --depth 1 --branch dev https://github.com/KernelSU-Next/KernelSU-Next.git kernelsu-next
           cd kernelsu-next
 
           echo ">>> Installing Rust and Android target..."
@@ -1014,29 +1014,21 @@ jobs:
           source "$HOME/.cargo/env"
           rustup target add aarch64-linux-android
 
-          echo ">>> Installing Android NDK..."
-          # Gunakan setup-ndk action di step terpisah idealnya, tapi di sini kita set env manual
-          # Kita asumsikan NDK sudah tersedia di runner; jika tidak, gunakan nttld/setup-ndk
-          # Untuk sederhananya, kita gunakan NDK yang sudah ada di runner (biasanya ada)
-          # Jika tidak, kita bisa install via sdkmanager, tapi itu rumit.
-          # Sebagai fallback, kita skip ksud build dan hanya build manager tanpa ksud.
-          # Tapi untuk kelengkapan, kita coba build ksud dengan cross.
-          echo ">>> Installing cross..."
-          cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1
+          echo ">>> Building ksud for arm64 with cross..."
+          cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1 || true
 
-          echo ">>> Building ksud for arm64..."
           cd userspace/ksud
-          cross build --release --target aarch64-linux-android || {
-            echo "::warning::ksud build failed; manager will be built without bundled ksud"
-            exit 0
-          }
-          KSud_BIN="target/aarch64-linux-android/release/ksud"
-          if [ -f "$KSud_BIN" ]; then
-            mkdir -p ../../manager/app/src/main/jniLibs/arm64-v8a
-            cp "$KSud_BIN" ../../manager/app/src/main/jniLibs/arm64-v8a/libksud.so
-            echo ">>> ksud copied to jniLibs"
+          if cross build --release --target aarch64-linux-android; then
+            KSUD_BIN="target/aarch64-linux-android/release/ksud"
+            if [ -f "$KSUD_BIN" ]; then
+              mkdir -p ../../manager/app/src/main/jniLibs/arm64-v8a
+              cp "$KSUD_BIN" ../../manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+              echo ">>> ksud copied to jniLibs/arm64-v8a/libksud.so"
+            else
+              echo "::warning::ksud binary not found after build"
+            fi
           else
-            echo "::warning::ksud binary not found after build"
+            echo "::warning::ksud build failed; manager will be built without bundled ksud"
           fi
 
       - name: Build KernelSU Next Manager
