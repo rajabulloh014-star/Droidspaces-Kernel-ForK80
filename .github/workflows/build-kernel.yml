@@ -304,6 +304,87 @@ jobs:
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
 
+      - name: Fix SUSFS compile errors (SUSFS_LOGI_RL & copied_size)
+        if: ${{ inputs.enable_susfs }}
+        run: |
+          set -e
+          cd kernel
+          echo ">>> Fixing SUSFS compile errors..."
+
+          # Pastikan semua header SUSFS sudah tersalin (kadang patch menolak hunk header)
+          if [ -d "/tmp/susfs4ksu/kernel_patches/include/linux" ]; then
+            for f in /tmp/susfs4ksu/kernel_patches/include/linux/*.h; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              if [ ! -f "include/linux/$base" ]; then
+                echo ">>> Copying missing header: $base"
+                cp -v "$f" "include/linux/$base"
+              fi
+            done
+          fi
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          # 1) Cek apakah SUSFS_LOGI_RL terdefinisi di header
+          has_in_header = False
+          for h in [Path("include/linux/susfs.h"), Path("include/linux/susfs_def.h")]:
+              if h.exists() and "SUSFS_LOGI_RL" in h.read_text(errors="ignore"):
+                  has_in_header = True
+                  print(f"SUSFS_LOGI_RL found in {h}")
+                  break
+
+          p = Path("fs/susfs.c")
+          if not p.exists():
+              print("ERROR: fs/susfs.c not found")
+              raise SystemExit(1)
+
+          text = p.read_text(errors="ignore")
+
+          # 2) Tambahkan fallback macro SUSFS_LOGI_RL jika belum ada
+          if not has_in_header and "define SUSFS_LOGI_RL" not in text:
+              matches = list(re.finditer(r'^#include\s+.*$', text, re.M))
+              insert_at = matches[-1].end() if matches else 0
+              fallback = (
+                  "\n#ifndef SUSFS_LOGI_RL\n"
+                  "#define SUSFS_LOGI_RL(fmt, ...) pr_info(\"susfs: \" fmt, ##__VA_ARGS__)\n"
+                  "#endif\n"
+              )
+              text = text[:insert_at] + fallback + text[insert_at:]
+              print("Added fallback SUSFS_LOGI_RL macro to fs/susfs.c")
+          else:
+              print("SUSFS_LOGI_RL already available (header or existing define)")
+
+          # 3) Fix unused variable copied_size
+          if "copied_size" in text and "(void)copied_size;" not in text:
+              pattern = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*=\s*[^;]+;)'
+              if re.search(pattern, text):
+                  text = re.sub(pattern, r'\1\n\t(void)copied_size;', text, count=1)
+                  print("Added (void)copied_size; after declaration (with init)")
+              else:
+                  pattern2 = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*;)'
+                  if re.search(pattern2, text):
+                      text = re.sub(pattern2, r'\1\n\t(void)copied_size;', text, count=1)
+                      print("Added (void)copied_size; after declaration")
+                  else:
+                      print("WARNING: copied_size declaration pattern not matched; will add defensive usage")
+                      # Fallback: sisipkan (void)copied_size; di awal fungsi yang mendeklarasikan
+                      text = re.sub(
+                          r'(copied_size\s*;)',
+                          r'\1\n\t(void)copied_size;',
+                          text,
+                          count=1
+                      )
+          else:
+              print("copied_size already handled or not present")
+
+          p.write_text(text)
+          PY
+
+          echo ">>> SUSFS compile error fixes applied"
+          grep -nE 'SUSFS_LOGI_RL|copied_size' fs/susfs.c | head -n 20 || true
+
       - name: Integrate NoMount
         if: ${{ inputs.enable_nomount }}
         run: |
