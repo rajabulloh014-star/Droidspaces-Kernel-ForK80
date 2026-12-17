@@ -22,10 +22,15 @@ on:
         type: boolean
         default: true
       enable_bakasu:
-        description: 'Enable BakaSU (KernelSU variant)'
+        description: 'Enable BakaSU (KernelSU variant) — mutually exclusive with KernelSU Next'
         required: false
         type: boolean
         default: true
+      enable_kernelsu_next:
+        description: 'Enable KernelSU Next (replaces BakaSU) — set enable_bakasu=false first'
+        required: false
+        type: boolean
+        default: false
       enable_susfs:
         description: 'Enable SUSFS (Root hiding)'
         required: false
@@ -64,6 +69,21 @@ jobs:
     steps:
       - name: Checkout build config
         uses: actions/checkout@v4
+
+      - name: Validate root manager selection
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.enable_bakasu }}" = "true" ] && [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
+            echo "::error::Both BakaSU and KernelSU Next are enabled. Pick ONE (set the other to false)."
+            exit 1
+          fi
+          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
+            echo "::notice::Root manager = KernelSU Next"
+          elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
+            echo "::notice::Root manager = BakaSU"
+          else
+            echo "::notice::No root manager enabled (stock / SUSFS only)"
+          fi
 
       - name: Free disk space
         run: |
@@ -110,19 +130,22 @@ jobs:
           echo "Kernel version: $(make kernelversion)"
           make kernelversion | grep -q '^6\.1\.' || { echo "::error::Expected a 6.1 kernel"; exit 1; }
 
-      - name: Clean existing KernelSU before BakaSU
-        if: ${{ inputs.enable_bakasu }}
+      - name: Clean existing KernelSU before integration
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
-          echo ">>> Cleaning existing KernelSU integration..."
-          rm -rf KernelSU drivers/kernelsu
-          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu\//d' drivers/Makefile
+          echo ">>> Cleaning existing KernelSU/Next integration..."
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu drivers/kernelsu-next
+          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu/d' drivers/Makefile
+          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu-next/d' drivers/Makefile
           [ -f drivers/Kconfig ] && sed -i '/source "drivers\/kernelsu\/Kconfig"/d' drivers/Kconfig
+          [ -f drivers/Kconfig ] && sed -i '/source "drivers\/kernelsu-next\/Kconfig"/d' drivers/Kconfig
           echo ">>> Cleanup done."
 
       - name: Integrate BakaSU
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu && !inputs.enable_kernelsu_next }}
         run: |
+          set -e
           cd kernel
           echo ">>> Integrating BakaSU..."
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
@@ -144,6 +167,41 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
+
+      - name: Integrate KernelSU Next
+        if: ${{ inputs.enable_kernelsu_next }}
+        run: |
+          set -e
+          cd kernel
+          echo ">>> Integrating KernelSU Next..."
+          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+
+          # Verify directories exist (KernelSU Next copies into drivers/kernelsu + KernelSU-Next)
+          if [ ! -d drivers/kernelsu ] && [ ! -d KernelSU-Next ]; then
+            echo "::error::KernelSU Next integration did not create drivers/kernelsu or KernelSU-Next"
+            ls -la drivers/ | grep -i kernel || true
+            exit 1
+          fi
+
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
+          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
+          ZORN_CFG="$GITHUB_WORKSPACE/configs/zorn_GKI.config"
+
+          apply_config() {
+            local file="$1"
+            [ -f "$file" ] || return 0
+            echo ">>> Enabling KernelSU Next in $file"
+            sed -i '/^CONFIG_KSU=/d' "$file"
+            sed -i '/^CONFIG_KSU_MANUAL_HOOK=/d' "$file"
+            sed -i '/^CONFIG_KSU_KPROBES_HOOK=/d' "$file"
+            echo "CONFIG_KSU=y" >> "$file"
+            echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$file"
+          }
+          [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
+          [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
+          [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
+
+          echo ">>> KernelSU Next integration OK"
 
       - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
@@ -320,7 +378,7 @@ jobs:
           echo ">>> WireGuard/IPSet config applied"
 
       - name: Add manual ksu_handle_setresuid hook
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -364,7 +422,7 @@ jobs:
           grep -n "ksu_handle_setresuid" kernel/sys.c
 
       - name: Add manual ksu_handle_execveat hook
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -429,7 +487,7 @@ jobs:
           grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
 
       - name: Add remaining manual KSU hooks
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -566,22 +624,22 @@ jobs:
           PY
 
       - name: Fix missing ksu_late_loaded declaration
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
           echo ">>> Checking and patching ksu_late_loaded..."
 
-          for h in $(find drivers/kernelsu KernelSU -name 'ksu.h' 2>/dev/null || true); do
+          for h in $(find drivers/kernelsu KernelSU KernelSU-Next -name 'ksu.h' 2>/dev/null || true); do
             if ! grep -q 'ksu_late_loaded' "$h"; then
               echo ">>> Appending extern declaration to $h"
               echo "extern bool ksu_late_loaded;" >> "$h"
             fi
           done
 
-          INIT_C=$(find drivers/kernelsu KernelSU -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
+          INIT_C=$(find drivers/kernelsu KernelSU KernelSU-Next -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
           if [ -n "$INIT_C" ] && grep -q 'ksu_late_loaded' "$INIT_C"; then
             if ! grep -qE '(extern[[:space:]]+bool[[:space:]]+ksu_late_loaded|bool[[:space:]]+ksu_late_loaded)' "$INIT_C"; then
-              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU 2>/dev/null; then
+              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU KernelSU-Next 2>/dev/null; then
                 DECL="extern bool ksu_late_loaded;"
               else
                 DECL="bool ksu_late_loaded = false;"
@@ -594,14 +652,14 @@ jobs:
                 sed -i "1i ${DECL}" "$INIT_C"
               fi
             else
-              echo ">>> ksu_late_loaded sudah dideklarasikan di $INIT_C"
+              echo ">>> ksu_late_loaded already declared in $INIT_C"
             fi
           else
-            echo ">>> Tidak ditemukan init.c yang menggunakan ksu_late_loaded; lewati."
+            echo ">>> init.c referencing ksu_late_loaded not found; skipping."
           fi
 
       - name: Fix conflicting escape_to_root_for_init signature
-        if: ${{ inputs.enable_bakasu }}
+        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
         run: |
           cd kernel
           echo ">>> Fixing escape_to_root_for_init signature conflict..."
@@ -609,7 +667,7 @@ jobs:
           import re
           from pathlib import Path
 
-          roots = [Path("drivers/kernelsu"), Path("KernelSU")]
+          roots = [Path("drivers/kernelsu"), Path("KernelSU"), Path("KernelSU-Next")]
           c_files = []
           h_files = []
 
@@ -643,7 +701,7 @@ jobs:
                   else:
                       print(f"Header {hf} already matches or not found")
           PY
-          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU 2>/dev/null || true
+          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU KernelSU-Next 2>/dev/null || true
 
       - name: Apply Droidspaces kABI patch
         run: |
@@ -757,7 +815,7 @@ jobs:
                      KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_ENABLE_LOG \
                      KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG; do
             if grep -q "^CONFIG_${opt}=" "$OUT_DIR/.config" 2>/dev/null || \
-               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig fs/Kconfig 2>/dev/null; then
+               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig KernelSU-Next/Kconfig fs/Kconfig 2>/dev/null; then
               scripts/config --file "$OUT_DIR/.config" -e "$opt" 2>/dev/null || true
             fi
           done
@@ -797,7 +855,7 @@ jobs:
             LV_VAL="${LV_LINE#CONFIG_LOCALVERSION=}"
             info "CONFIG_LOCALVERSION=${LV_VAL}"
           else
-            info "CONFIG_LOCALVERSION tidak diset"
+            info "CONFIG_LOCALVERSION not set"
           fi
 
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
@@ -820,16 +878,15 @@ jobs:
             info "CONFIG_IP_SET is enabled"
           fi
 
-          # Verifikasi kernelrelease sebelum build
           KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
           info "Final kernel release string: $KREL"
           if echo "$KREL" | grep -qE '(-dirty|-g[0-9a-f]{7,})'; then
-            die "Kernel release masih ada suffix git-hash/dirty: $KREL"
+            die "Kernel release still contains git-hash/dirty suffix: $KREL"
           fi
           if ! echo "$KREL" | grep -q 'Predator-Apex'; then
-            die "Kernel release tidak mengandung -Predator-Apex: $KREL"
+            die "Kernel release does not contain -Predator-Apex: $KREL"
           fi
-          info "Kernel release bersih dengan brand -Predator-Apex"
+          info "Kernel release clean with -Predator-Apex brand"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
@@ -854,7 +911,7 @@ jobs:
 
           if [ "$BUILD_RC" -ne 0 ]; then
             echo "=========================================="
-            echo ">>> RINGKASAN ERROR DARI build.log:"
+            echo ">>> ERROR SUMMARY FROM build.log:"
             echo "=========================================="
             grep -nE 'error:|fatal error:|undefined reference|No rule to make target|modpost:|ld\.lld: error:|Error [0-9]' \
               "$GITHUB_WORKSPACE/build.log" | tail -n 120 || true
@@ -878,7 +935,7 @@ jobs:
           chmod +x scripts/package-anykernel3.sh
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU/KernelSU-Next+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -956,6 +1013,48 @@ jobs:
           echo ">>> Saved dist/apps/BakaSU-Manager.apk"
           ls -lh dist/apps/BakaSU-Manager.apk
 
+      - name: Fetch KernelSU Next Manager APK (standalone)
+        if: ${{ inputs.enable_kernelsu_next }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/apps
+          echo ">>> Fetching KernelSU Next Manager APK..."
+
+          APK=""
+          TMP=/tmp/ksunext-manager
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          echo "Trying KernelSU-Next/KernelSU-Next releases..."
+          gh release download --repo KernelSU-Next/KernelSU-Next --pattern '*.apk' --dir "$TMP/rel" --clobber 2>/dev/null || true
+          APK=$(find "$TMP/rel" -type f -name '*.apk' | head -n1 || true)
+
+          if [ -z "$APK" ]; then
+            echo "Trying nightly.link for KernelSU-Next Manager..."
+            for url in \
+              "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager/next/Manager-release.zip" \
+              "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build/next/Manager-release.zip"; do
+              echo "Trying $url"
+              if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+                unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
+                APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+                if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
+              fi
+            done
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "::warning::KernelSU Next Manager not found; falling back to KernelSU Official Manager (compatible with Next)"
+            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
+            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
+          fi
+
+          [ -n "$APK" ] || { echo "::error::No KernelSU Next Manager APK found"; exit 1; }
+          cp "$APK" dist/apps/KernelSU-Next-Manager.apk
+          echo ">>> Saved dist/apps/KernelSU-Next-Manager.apk"
+          ls -lh dist/apps/KernelSU-Next-Manager.apk
+
       - name: Fetch SUSFS Module ZIP (standalone)
         if: ${{ inputs.enable_susfs }}
         env:
@@ -1028,7 +1127,6 @@ jobs:
           TMP=/tmp/android-linux-tools
           rm -rf "$TMP"; mkdir -p "$TMP"
 
-          # Try nightly.link first
           for url in \
             "https://nightly.link/ivangotoy/android-linux-tools/workflows/build/master/android-linux-tools.zip"; do
             echo "Trying $url"
@@ -1059,7 +1157,21 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="droidspaces-6.1-zorn"
+
+          # Pick tag based on manager
+          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
+            TAG="droidspaces-6.1-zorn-ksunext"
+            MANAGER_LABEL="KernelSU Next (manual hooks)"
+            TITLE_SUFFIX="KernelSU-Next+SUSFS+NoMount+WireGuard+IPSet"
+          elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
+            TAG="droidspaces-6.1-zorn-bakasu"
+            MANAGER_LABEL="BakaSU (manual hooks)"
+            TITLE_SUFFIX="BakaSU+SUSFS+NoMount+WireGuard+IPSet"
+          else
+            TAG="droidspaces-6.1-zorn-stock"
+            MANAGER_LABEL="None (stock)"
+            TITLE_SUFFIX="Stock+SUSFS+NoMount+WireGuard+IPSet"
+          fi
 
           echo "Artifacts:"
           find dist -type f -printf '  %p  %s bytes\n'
@@ -1069,31 +1181,34 @@ jobs:
           [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) containers.
 
           ## Features
+          - **Root manager**: \`${MANAGER_LABEL}\`
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
+          - **KernelSU Next**: ${{ inputs.enable_kernelsu_next && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **NoMount**: ${{ inputs.enable_nomount && 'Enabled' || 'Disabled' }}
           - **WireGuard**: ${{ inputs.enable_wireguard && 'Enabled' || 'Disabled' }}
           - **IPSet**: ${{ inputs.enable_ipset && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
-          - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` dilakukan di \`scripts/setlocalversion\`, brand \`-Predator-Apex\` ditambahkan di sana juga.
+          - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` in \`scripts/setlocalversion\`, brand \`-Predator-Apex\` also added there.
 
-          ## Daftar file (terpisah, unduh satu per satu)
+          ## File list (separate downloads)
 
-          | File | Deskripsi |
+          | File | Description |
           | --- | --- |
-          | \`AnyKernel3_zorn_droidspaces.zip\` | Kernel flashable via recovery/AnyKernel3 |
-          | \`Image\` | Kernel image mentah (arm64) |
-          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
-          | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
-          | \`NoMount-Metamodule.zip\` | Metamodule NoMount untuk manajer BakaSU/KernelSU |
-          | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, dll.) |
+          | \`AnyKernel3_zorn_droidspaces.zip\` | Flashable kernel via recovery/AnyKernel3 |
+          | \`Image\` | Raw arm64 kernel image |
+          | \`BakaSU-Manager.apk\` | BakaSU / KernelSU Manager app (if BakaSU enabled) |
+          | \`KernelSU-Next-Manager.apk\` | KernelSU Next Manager app (if KernelSU Next enabled) |
+          | \`SUSFS-Module.zip\` | SUSFS module for KernelSU-family managers |
+          | \`NoMount-Metamodule.zip\` | NoMount metamodule for KernelSU-family managers |
+          | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, etc.) |
 
-          ## Cara pasang
-          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
-          2. Install \`BakaSU-Manager.apk\`.
-          3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
-          4. Flash \`NoMount-Metamodule.zip\` sebagai modul (jika tersedia).
-          5. Flash \`android-linux-tools.zip\` sebagai modul (untuk ipset/wg CLI).
+          ## Install steps
+          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` via recovery.
+          2. Install the matching Manager APK (\`BakaSU-Manager.apk\` or \`KernelSU-Next-Manager.apk\`).
+          3. Open the Manager, flash \`SUSFS-Module.zip\` as a module.
+          4. Flash \`NoMount-Metamodule.zip\` as a module (if available).
+          5. Flash \`android-linux-tools.zip\` as a module (for ipset/wg CLI).
           6. Reboot.
 
           | | |
@@ -1102,10 +1217,10 @@ jobs:
           | KMI | generation 11, matches \`6.1.x-android14-11-*\` |
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
-          | Integrated root | BakaSU (manual hooks) |
+          | Integrated root | ${MANAGER_LABEL} |
           | Integrated hiding | SUSFS + NoMount |
           | Networking | WireGuard + IPSet |
-          | Version string | \`6.1.x-Predator-Apex\` (tanpa \`-g<sha>\` / \`-dirty\`) |
+          | Version string | \`6.1.x-Predator-Apex\` (no \`-g<sha>\` / \`-dirty\`) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
@@ -1115,6 +1230,7 @@ jobs:
             "dist/Image-zorn-droidspaces/Image"
           )
           [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
+          [ -f "dist/apps/KernelSU-Next-Manager.apk" ] && FILES+=("dist/apps/KernelSU-Next-Manager.apk")
           [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
           [ -f "dist/modules/NoMount-Metamodule.zip" ] && FILES+=("dist/modules/NoMount-Metamodule.zip")
           [ -f "dist/tools/android-linux-tools.zip" ] && FILES+=("dist/tools/android-linux-tools.zip")
@@ -1124,7 +1240,7 @@ jobs:
             gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
+              --title "Droidspaces (6.1, zorn) ${TITLE_SUFFIX} Predator-Apex" \
               --notes-file notes.md \
               "${FILES[@]}"
           fi
