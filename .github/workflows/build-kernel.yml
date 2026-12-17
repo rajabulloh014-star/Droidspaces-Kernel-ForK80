@@ -331,23 +331,16 @@ jobs:
           # ============================================================
           # 1) SUSFS_LOGI_RL / SUSFS_LOGE_RL fallback
           # ============================================================
-          # SUSFS 6.1 mendefinisikan SUSFS_LOGI_RL/SUSFS_LOGE_RL HANYA di dalam
-          # blok `#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG`. Kalau config tsb tidak
-          # aktif, blok #else hanya mendefinisikan SUSFS_LOGI/SUSFS_LOGE, shg
-          # pemanggilan SUSFS_LOGI_RL di baris ~82 & ~153 menjadi undeclared.
-
           uses_rl = "SUSFS_LOGI_RL" in text or "SUSFS_LOGE_RL" in text
           if not uses_rl:
               print("SUSFS_LOGI_RL/LOGE_RL tidak digunakan di fs/susfs.c; skip")
           else:
-              # Cari blok: #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG ... #else ... #endif
               m = re.search(
                   r'(#ifdef\s+CONFIG_KSU_SUSFS_ENABLE_LOG)(.*?)(#else)(.*?)(#endif)',
                   text,
                   re.DOTALL,
               )
               if not m:
-                  # Fallback total: sisipkan definisi kosong di paling atas
                   if "define SUSFS_LOGI_RL" not in text:
                       header = (
                           "/* Fallback macros for SUSFS_LOGI_RL / SUSFS_LOGE_RL */\n"
@@ -359,7 +352,7 @@ jobs:
                           "#endif\n\n"
                       )
                       text = header + text
-                      print("Injected fallback macros at top of fs/susfs.c (no #ifdef block found)")
+                      print("Injected fallback macros at top of fs/susfs.c")
               else:
                   else_content = m.group(4)
                   need_logi = "SUSFS_LOGI_RL" in text and "SUSFS_LOGI_RL" not in else_content
@@ -370,12 +363,7 @@ jobs:
                           add += "#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...) do {} while (0)\n#endif\n"
                       if need_loge:
                           add += "#ifndef SUSFS_LOGE_RL\n#define SUSFS_LOGE_RL(fmt, ...) do {} while (0)\n#endif\n"
-                      # Sisipkan di akhir blok #else (sebelum #endif)
-                      text = (
-                          text[:m.end(4)]
-                          + add
-                          + text[m.end(4):]
-                      )
+                      text = text[:m.end(4)] + add + text[m.end(4):]
                       print(f"Injected fallback into #else block (logi={need_logi}, loge={need_loge})")
                   else:
                       print("SUSFS_LOGI_RL / SUSFS_LOGE_RL already defined in #else block")
@@ -384,13 +372,11 @@ jobs:
           # 2) copied_size unused variable
           # ============================================================
           if "copied_size" in text and "(void)copied_size;" not in text:
-              # Cari deklarasi beserta inisialisasi: tipe copied_size = ...;
               pattern = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*=\s*[^;]+;)'
               if re.search(pattern, text):
                   text = re.sub(pattern, r'\1\n\t(void)copied_size;', text, count=1)
                   print("Added (void)copied_size; after initialized declaration")
               else:
-                  # Cari deklarasi tanpa inisialisasi: tipe copied_size;
                   pattern2 = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*;)'
                   if re.search(pattern2, text):
                       text = re.sub(pattern2, r'\1\n\t(void)copied_size;', text, count=1)
@@ -407,6 +393,29 @@ jobs:
           grep -nE 'SUSFS_LOGI_RL|SUSFS_LOGE_RL' fs/susfs.c | head -n 12 || true
           grep -n 'copied_size' fs/susfs.c | head -n 5 || true
           echo ">>> SUSFS compile error fixes applied"
+
+      - name: Suppress SUSFS unused-function warnings
+        if: ${{ inputs.enable_susfs }}
+        run: |
+          set -e
+          cd kernel
+          echo ">>> Suppressing unused-function warnings for fs/susfs.o..."
+
+          if [ ! -f fs/Makefile ]; then
+            echo "ERROR: fs/Makefile not found"
+            exit 1
+          fi
+
+          if grep -q 'CFLAGS_susfs.o' fs/Makefile; then
+            echo ">>> CFLAGS_susfs.o already present in fs/Makefile; skipping."
+          else
+            echo ">>> Adding CFLAGS_susfs.o += -Wno-unused-function to fs/Makefile"
+            echo 'CFLAGS_susfs.o += -Wno-unused-function' >> fs/Makefile
+          fi
+
+          echo ">>> Verifying:"
+          grep -n 'CFLAGS_susfs.o' fs/Makefile || true
+          echo ">>> Unused-function warnings for fs/susfs.o suppressed"
 
       - name: Integrate NoMount
         if: ${{ inputs.enable_nomount }}
@@ -949,10 +958,6 @@ jobs:
           # ============================================================
           # POST-OLDDEFCONFIG: paksa CONFIG_KSU_SUSFS_ENABLE_LOG=y
           # ============================================================
-          # SUSFS_LOGI_RL / SUSFS_LOGE_RL hanya didefinisikan di blok
-          # `#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG`. Kalau olddefconfig
-          # men-drop opsi ini, kompilasi akan gagal dengan
-          # "call to undeclared function 'SUSFS_LOGI_RL'".
           if [ -f fs/susfs.c ] && grep -q 'CONFIG_KSU_SUSFS_ENABLE_LOG' fs/susfs.c; then
             info "Forcing CONFIG_KSU_SUSFS_ENABLE_LOG=y after olddefconfig"
             if grep -q '^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' "$OUT_DIR/.config"; then
@@ -960,7 +965,6 @@ jobs:
             elif ! grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$OUT_DIR/.config"; then
               echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y' >> "$OUT_DIR/.config"
             fi
-            # Re-run olddefconfig supaya dependensi tetap konsisten
             make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
             grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$OUT_DIR/.config" \
               || die "CONFIG_KSU_SUSFS_ENABLE_LOG=y still missing after forced edit"
