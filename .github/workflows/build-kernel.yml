@@ -36,6 +36,16 @@ on:
         required: false
         type: boolean
         default: true
+      enable_wireguard:
+        description: 'Enable WireGuard (in-kernel VPN)'
+        required: false
+        type: boolean
+        default: true
+      enable_ipset:
+        description: 'Enable IPSet (advanced netfilter)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -248,7 +258,6 @@ jobs:
           echo ">>> Integrating NoMount (maxsteeel/nomount)..."
           curl -LSsf "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -
 
-          # Add CONFIG_NOMOUNT=y to defconfig and fragments so olddefconfig picks it up
           apply_nomount_config() {
             local file="$1"
             [ -f "$file" ] || return 0
@@ -266,6 +275,49 @@ jobs:
           grep -q 'fs/nomount/Kconfig' fs/Kconfig || { echo "::error::fs/Kconfig missing nomount source"; exit 1; }
           [ -L fs/nomount ] || [ -d fs/nomount ] || { echo "::error::fs/nomount missing"; exit 1; }
           echo ">>> NoMount integration OK"
+
+      - name: Integrate WireGuard and IPSet
+        if: ${{ inputs.enable_wireguard || inputs.enable_ipset }}
+        run: |
+          set -e
+          cd kernel
+          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
+          ZORN_CFG="$GITHUB_WORKSPACE/configs/zorn_GKI.config"
+          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
+
+          apply_wireguard_config() {
+            local file="$1"
+            [ -f "$file" ] || return 0
+            echo ">>> Enabling WireGuard in $file"
+            sed -i '/^CONFIG_WIREGUARD=/d' "$file"
+            echo "CONFIG_WIREGUARD=y" >> "$file"
+          }
+
+          apply_ipset_config() {
+            local file="$1"
+            [ -f "$file" ] || return 0
+            echo ">>> Enabling IPSet in $file"
+            sed -i '/^CONFIG_IP_SET=/d' "$file"
+            sed -i '/^CONFIG_IP_SET_MAX=/d' "$file"
+            echo "CONFIG_IP_SET=y" >> "$file"
+            echo "CONFIG_IP_SET_MAX=256" >> "$file"
+          }
+
+          if [ "${{ inputs.enable_wireguard }}" = "true" ]; then
+            echo ">>> Configuring WireGuard..."
+            [ -n "$DEFCONFIG" ] && apply_wireguard_config "$DEFCONFIG"
+            [ -f "$FRAGMENT" ] && apply_wireguard_config "$FRAGMENT"
+            [ -f "$ZORN_CFG" ] && apply_wireguard_config "$ZORN_CFG"
+          fi
+
+          if [ "${{ inputs.enable_ipset }}" = "true" ]; then
+            echo ">>> Configuring IPSet..."
+            [ -n "$DEFCONFIG" ] && apply_ipset_config "$DEFCONFIG"
+            [ -f "$FRAGMENT" ] && apply_ipset_config "$FRAGMENT"
+            [ -f "$ZORN_CFG" ] && apply_ipset_config "$ZORN_CFG"
+          fi
+
+          echo ">>> WireGuard/IPSet config applied"
 
       - name: Add manual ksu_handle_setresuid hook
         if: ${{ inputs.enable_bakasu }}
@@ -619,6 +671,8 @@ jobs:
           KERNEL_ROOT: ${{ github.workspace }}/kernel
           OUT_DIR: ${{ github.workspace }}/kernel/out
           ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          ENABLE_WIREGUARD: ${{ inputs.enable_wireguard }}
+          ENABLE_IPSET: ${{ inputs.enable_ipset }}
         run: |
           set -euo pipefail
 
@@ -631,6 +685,8 @@ jobs:
           CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}"
           ZORN_CONFIG="${ZORN_CONFIG:-}"
           ENABLE_NOMOUNT="${ENABLE_NOMOUNT:-true}"
+          ENABLE_WIREGUARD="${ENABLE_WIREGUARD:-true}"
+          ENABLE_IPSET="${ENABLE_IPSET:-true}"
 
           die() { printf '\n\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
           info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
@@ -712,6 +768,17 @@ jobs:
             scripts/config --file "$OUT_DIR/.config" -e NOMOUNT 2>/dev/null || true
           fi
 
+          if [ "$ENABLE_WIREGUARD" = "true" ]; then
+            info "Enabling CONFIG_WIREGUARD"
+            scripts/config --file "$OUT_DIR/.config" -e WIREGUARD 2>/dev/null || true
+          fi
+
+          if [ "$ENABLE_IPSET" = "true" ]; then
+            info "Enabling CONFIG_IP_SET"
+            scripts/config --file "$OUT_DIR/.config" -e IP_SET 2>/dev/null || true
+            scripts/config --file "$OUT_DIR/.config" --set-val IP_SET_MAX 256 2>/dev/null || true
+          fi
+
           info "Disabling CONFIG_LOCALVERSION_AUTO (belt-and-suspenders; strip done in setlocalversion)"
           scripts/config --file "$OUT_DIR/.config" -d LOCALVERSION_AUTO 2>/dev/null || true
 
@@ -743,6 +810,16 @@ jobs:
             info "CONFIG_NOMOUNT is enabled"
           fi
 
+          if [ "$ENABLE_WIREGUARD" = "true" ]; then
+            grep -q '^CONFIG_WIREGUARD=y' "$OUT_DIR/.config" || die "CONFIG_WIREGUARD=y not found in .config"
+            info "CONFIG_WIREGUARD is enabled"
+          fi
+
+          if [ "$ENABLE_IPSET" = "true" ]; then
+            grep -q '^CONFIG_IP_SET=y' "$OUT_DIR/.config" || die "CONFIG_IP_SET=y not found in .config"
+            info "CONFIG_IP_SET is enabled"
+          fi
+
           # Verifikasi kernelrelease sebelum build
           KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
           info "Final kernel release string: $KREL"
@@ -769,6 +846,8 @@ jobs:
           CONFIG_FRAGMENT="$CONFIG_FRAGMENT" \
           ZORN_CONFIG="$ZORN_CONFIG" \
           ENABLE_NOMOUNT="$ENABLE_NOMOUNT" \
+          ENABLE_WIREGUARD="$ENABLE_WIREGUARD" \
+          ENABLE_IPSET="$ENABLE_IPSET" \
           bash scripts/build-kernel.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           BUILD_RC=${PIPESTATUS[0]}
           set -e
@@ -799,7 +878,7 @@ jobs:
           chmod +x scripts/package-anykernel3.sh
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS NoMount Predator-Apex" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -937,6 +1016,43 @@ jobs:
             ls -lh dist/modules/NoMount-Metamodule.zip
           fi
 
+      - name: Fetch userspace tools (WireGuard + IPSet)
+        if: ${{ inputs.enable_wireguard || inputs.enable_ipset }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/tools
+          echo ">>> Fetching userspace tools (WireGuard + IPSet)..."
+
+          TMP=/tmp/android-linux-tools
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          # Try nightly.link first
+          for url in \
+            "https://nightly.link/ivangotoy/android-linux-tools/workflows/build/master/android-linux-tools.zip"; do
+            echo "Trying $url"
+            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+              if unzip -q -o "$TMP/dl.zip" -d "$TMP" 2>/dev/null; then
+                TOOLS=$(find "$TMP" -type f -name '*.zip' | head -n1 || true)
+                if [ -n "$TOOLS" ]; then echo "Found via nightly.link"; break; fi
+              fi
+            fi
+          done
+
+          if [ -z "$TOOLS" ]; then
+            gh release download --repo ivangotoy/android-linux-tools --pattern '*.zip' --dir "$TMP/rel" --clobber 2>/dev/null || true
+            TOOLS=$(find "$TMP/rel" -type f -name '*.zip' 2>/dev/null | head -n1 || true)
+          fi
+
+          if [ -z "$TOOLS" ]; then
+            echo "::warning::android-linux-tools ZIP not found; skipping"
+          else
+            cp "$TOOLS" dist/tools/android-linux-tools.zip
+            echo ">>> Saved dist/tools/android-linux-tools.zip"
+            ls -lh dist/tools/android-linux-tools.zip
+          fi
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -956,6 +1072,8 @@ jobs:
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **NoMount**: ${{ inputs.enable_nomount && 'Enabled' || 'Disabled' }}
+          - **WireGuard**: ${{ inputs.enable_wireguard && 'Enabled' || 'Disabled' }}
+          - **IPSet**: ${{ inputs.enable_ipset && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
           - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` dilakukan di \`scripts/setlocalversion\`, brand \`-Predator-Apex\` ditambahkan di sana juga.
 
@@ -968,13 +1086,15 @@ jobs:
           | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
           | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
           | \`NoMount-Metamodule.zip\` | Metamodule NoMount untuk manajer BakaSU/KernelSU |
+          | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, dll.) |
 
           ## Cara pasang
           1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
           2. Install \`BakaSU-Manager.apk\`.
           3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
           4. Flash \`NoMount-Metamodule.zip\` sebagai modul (jika tersedia).
-          5. Reboot.
+          5. Flash \`android-linux-tools.zip\` sebagai modul (untuk ipset/wg CLI).
+          6. Reboot.
 
           | | |
           | --- | --- |
@@ -984,6 +1104,7 @@ jobs:
           | Toolchain | clang-r487747c |
           | Integrated root | BakaSU (manual hooks) |
           | Integrated hiding | SUSFS + NoMount |
+          | Networking | WireGuard + IPSet |
           | Version string | \`6.1.x-Predator-Apex\` (tanpa \`-g<sha>\` / \`-dirty\`) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
@@ -996,13 +1117,14 @@ jobs:
           [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
           [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
           [ -f "dist/modules/NoMount-Metamodule.zip" ] && FILES+=("dist/modules/NoMount-Metamodule.zip")
+          [ -f "dist/tools/android-linux-tools.zip" ] && FILES+=("dist/tools/android-linux-tools.zip")
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $TAG exists, uploading with --clobber"
             gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS+NoMount Predator-Apex" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
               --notes-file notes.md \
               "${FILES[@]}"
           fi
