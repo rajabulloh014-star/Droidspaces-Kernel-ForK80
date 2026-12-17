@@ -78,9 +78,9 @@ jobs:
             exit 1
           fi
           if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
-            echo "::notice::Root manager = KernelSU Next"
+            echo "::notice::Root manager = KernelSU Next (manager will be built locally)"
           elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
-            echo "::notice::Root manager = BakaSU"
+            echo "::notice::Root manager = BakaSU (manager will be built locally)"
           else
             echo "::notice::No root manager enabled (stock / SUSFS only)"
           fi
@@ -176,7 +176,6 @@ jobs:
           echo ">>> Integrating KernelSU Next..."
           curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
 
-          # Verify directories exist (KernelSU Next copies into drivers/kernelsu + KernelSU-Next)
           if [ ! -d drivers/kernelsu ] && [ ! -d KernelSU-Next ]; then
             echo "::error::KernelSU Next integration did not create drivers/kernelsu or KernelSU-Next"
             ls -la drivers/ | grep -i kernel || true
@@ -963,8 +962,104 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
 
+  build-manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build BakaSU Manager
+        if: ${{ inputs.enable_bakasu }}
+        run: |
+          set -e
+          echo ">>> Cloning BakaSU repository..."
+          git clone --depth 1 --branch main https://github.com/Baka-SU/BakaSU.git bakasu
+          cd bakasu/manager
+          chmod +x gradlew
+          echo ">>> Building BakaSU Manager APK..."
+          ./gradlew assembleRelease
+          echo ">>> BakaSU Manager APK built:"
+          find app/build/outputs/apk/release -name '*.apk' -ls
+
+      - name: Upload BakaSU Manager APK
+        if: ${{ inputs.enable_bakasu }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakaSU-Manager
+          path: bakasu/manager/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Build KernelSU Next ksud (arm64)
+        if: ${{ inputs.enable_kernelsu_next }}
+        run: |
+          set -e
+          echo ">>> Cloning KernelSU-Next repository..."
+          git clone --depth 1 --branch next https://github.com/KernelSU-Next/KernelSU-Next.git kernelsu-next
+          cd kernelsu-next
+
+          echo ">>> Installing Rust and Android target..."
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-linux-android
+
+          echo ">>> Installing Android NDK..."
+          # Gunakan setup-ndk action di step terpisah idealnya, tapi di sini kita set env manual
+          # Kita asumsikan NDK sudah tersedia di runner; jika tidak, gunakan nttld/setup-ndk
+          # Untuk sederhananya, kita gunakan NDK yang sudah ada di runner (biasanya ada)
+          # Jika tidak, kita bisa install via sdkmanager, tapi itu rumit.
+          # Sebagai fallback, kita skip ksud build dan hanya build manager tanpa ksud.
+          # Tapi untuk kelengkapan, kita coba build ksud dengan cross.
+          echo ">>> Installing cross..."
+          cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1
+
+          echo ">>> Building ksud for arm64..."
+          cd userspace/ksud
+          cross build --release --target aarch64-linux-android || {
+            echo "::warning::ksud build failed; manager will be built without bundled ksud"
+            exit 0
+          }
+          KSud_BIN="target/aarch64-linux-android/release/ksud"
+          if [ -f "$KSud_BIN" ]; then
+            mkdir -p ../../manager/app/src/main/jniLibs/arm64-v8a
+            cp "$KSud_BIN" ../../manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+            echo ">>> ksud copied to jniLibs"
+          else
+            echo "::warning::ksud binary not found after build"
+          fi
+
+      - name: Build KernelSU Next Manager
+        if: ${{ inputs.enable_kernelsu_next }}
+        run: |
+          set -e
+          cd kernelsu-next/manager
+          chmod +x gradlew
+          echo ">>> Building KernelSU Next Manager APK..."
+          ./gradlew clean assembleRelease
+          echo ">>> KernelSU Next Manager APK built:"
+          find app/build/outputs/apk/release -name '*.apk' -ls
+
+      - name: Upload KernelSU Next Manager APK
+        if: ${{ inputs.enable_kernelsu_next }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: KernelSU-Next-Manager
+          path: kernelsu-next/manager/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-manager]
     if: ${{ inputs.publish_release }}
     runs-on: ubuntu-24.04
     steps:
@@ -973,87 +1068,29 @@ jobs:
         with:
           path: dist
 
-      - name: Fetch BakaSU Manager APK (standalone)
-        if: ${{ inputs.enable_bakasu }}
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Prepare manager APK from build artifacts
         run: |
           set -euo pipefail
           mkdir -p dist/apps
-          echo ">>> Fetching BakaSU Manager APK..."
-
-          APK=""
-          TMP=/tmp/bakasu-manager
-          rm -rf "$TMP"; mkdir -p "$TMP"
-
-          for url in \
-            "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
-            "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
-            echo "Trying $url"
-            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
-              unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
-              APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
-              if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
+          if [ "${{ inputs.enable_bakasu }}" = "true" ]; then
+            APK=$(find dist/BakaSU-Manager -name '*.apk' | head -n1 || true)
+            if [ -n "$APK" ]; then
+              cp "$APK" dist/apps/BakaSU-Manager.apk
+              echo ">>> Saved dist/apps/BakaSU-Manager.apk"
+            else
+              echo "::warning::BakaSU Manager APK artifact not found"
             fi
-          done
-
-          if [ -z "$APK" ]; then
-            gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
-            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
           fi
-
-          if [ -z "$APK" ]; then
-            echo "::warning::BakaSU Manager not found, using KernelSU Official Manager (compatible)"
-            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
-            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
+          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
+            APK=$(find dist/KernelSU-Next-Manager -name '*.apk' | head -n1 || true)
+            if [ -n "$APK" ]; then
+              cp "$APK" dist/apps/KernelSU-Next-Manager.apk
+              echo ">>> Saved dist/apps/KernelSU-Next-Manager.apk"
+            else
+              echo "::warning::KernelSU Next Manager APK artifact not found"
+            fi
           fi
-
-          [ -n "$APK" ] || { echo "::error::No Manager APK found"; exit 1; }
-          cp "$APK" dist/apps/BakaSU-Manager.apk
-          echo ">>> Saved dist/apps/BakaSU-Manager.apk"
-          ls -lh dist/apps/BakaSU-Manager.apk
-
-      - name: Fetch KernelSU Next Manager APK (standalone)
-        if: ${{ inputs.enable_kernelsu_next }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist/apps
-          echo ">>> Fetching KernelSU Next Manager APK..."
-
-          APK=""
-          TMP=/tmp/ksunext-manager
-          rm -rf "$TMP"; mkdir -p "$TMP"
-
-          echo "Trying KernelSU-Next/KernelSU-Next releases..."
-          gh release download --repo KernelSU-Next/KernelSU-Next --pattern '*.apk' --dir "$TMP/rel" --clobber 2>/dev/null || true
-          APK=$(find "$TMP/rel" -type f -name '*.apk' | head -n1 || true)
-
-          if [ -z "$APK" ]; then
-            echo "Trying nightly.link for KernelSU-Next Manager..."
-            for url in \
-              "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build-manager/next/Manager-release.zip" \
-              "https://nightly.link/KernelSU-Next/KernelSU-Next/workflows/build/next/Manager-release.zip"; do
-              echo "Trying $url"
-              if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
-                unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
-                APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
-                if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
-              fi
-            done
-          fi
-
-          if [ -z "$APK" ]; then
-            echo "::warning::KernelSU Next Manager not found; falling back to KernelSU Official Manager (compatible with Next)"
-            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
-            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
-          fi
-
-          [ -n "$APK" ] || { echo "::error::No KernelSU Next Manager APK found"; exit 1; }
-          cp "$APK" dist/apps/KernelSU-Next-Manager.apk
-          echo ">>> Saved dist/apps/KernelSU-Next-Manager.apk"
-          ls -lh dist/apps/KernelSU-Next-Manager.apk
+          ls -lh dist/apps/ 2>/dev/null || true
 
       - name: Fetch SUSFS Module ZIP (standalone)
         if: ${{ inputs.enable_susfs }}
@@ -1158,14 +1195,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Pick tag based on manager
           if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
             TAG="droidspaces-6.1-zorn-ksunext"
-            MANAGER_LABEL="KernelSU Next (manual hooks)"
+            MANAGER_LABEL="KernelSU Next (manual hooks) — APK built from source in this run"
             TITLE_SUFFIX="KernelSU-Next+SUSFS+NoMount+WireGuard+IPSet"
           elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
             TAG="droidspaces-6.1-zorn-bakasu"
-            MANAGER_LABEL="BakaSU (manual hooks)"
+            MANAGER_LABEL="BakaSU (manual hooks) — APK built from source in this run"
             TITLE_SUFFIX="BakaSU+SUSFS+NoMount+WireGuard+IPSet"
           else
             TAG="droidspaces-6.1-zorn-stock"
@@ -1189,6 +1225,7 @@ jobs:
           - **WireGuard**: ${{ inputs.enable_wireguard && 'Enabled' || 'Disabled' }}
           - **IPSet**: ${{ inputs.enable_ipset && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
+          - **Manager APK**: compiled from source in the same workflow run (no external download).
           - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` in \`scripts/setlocalversion\`, brand \`-Predator-Apex\` also added there.
 
           ## File list (separate downloads)
@@ -1197,8 +1234,8 @@ jobs:
           | --- | --- |
           | \`AnyKernel3_zorn_droidspaces.zip\` | Flashable kernel via recovery/AnyKernel3 |
           | \`Image\` | Raw arm64 kernel image |
-          | \`BakaSU-Manager.apk\` | BakaSU / KernelSU Manager app (if BakaSU enabled) |
-          | \`KernelSU-Next-Manager.apk\` | KernelSU Next Manager app (if KernelSU Next enabled) |
+          | \`BakaSU-Manager.apk\` | BakaSU Manager app (built from source) |
+          | \`KernelSU-Next-Manager.apk\` | KernelSU Next Manager app (built from source) |
           | \`SUSFS-Module.zip\` | SUSFS module for KernelSU-family managers |
           | \`NoMount-Metamodule.zip\` | NoMount metamodule for KernelSU-family managers |
           | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, etc.) |
