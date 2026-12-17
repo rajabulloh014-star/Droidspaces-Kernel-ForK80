@@ -22,15 +22,10 @@ on:
         type: boolean
         default: true
       enable_bakasu:
-        description: 'Enable BakaSU (KernelSU variant) — mutually exclusive with KernelSU Next'
+        description: 'Enable BakaSU (KernelSU variant)'
         required: false
         type: boolean
         default: true
-      enable_kernelsu_next:
-        description: 'Enable KernelSU Next (replaces BakaSU) — set enable_bakasu=false first'
-        required: false
-        type: boolean
-        default: false
       enable_susfs:
         description: 'Enable SUSFS (Root hiding)'
         required: false
@@ -69,21 +64,6 @@ jobs:
     steps:
       - name: Checkout build config
         uses: actions/checkout@v4
-
-      - name: Validate root manager selection
-        run: |
-          set -euo pipefail
-          if [ "${{ inputs.enable_bakasu }}" = "true" ] && [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
-            echo "::error::Both BakaSU and KernelSU Next are enabled. Pick ONE (set the other to false)."
-            exit 1
-          fi
-          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
-            echo "::notice::Root manager = KernelSU Next (manager will be built locally)"
-          elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
-            echo "::notice::Root manager = BakaSU (manager will be built locally)"
-          else
-            echo "::notice::No root manager enabled (stock / SUSFS only)"
-          fi
 
       - name: Free disk space
         run: |
@@ -130,22 +110,19 @@ jobs:
           echo "Kernel version: $(make kernelversion)"
           make kernelversion | grep -q '^6\.1\.' || { echo "::error::Expected a 6.1 kernel"; exit 1; }
 
-      - name: Clean existing KernelSU before integration
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+      - name: Clean existing KernelSU before BakaSU
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
-          echo ">>> Cleaning existing KernelSU/Next integration..."
-          rm -rf KernelSU KernelSU-Next drivers/kernelsu drivers/kernelsu-next
-          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu/d' drivers/Makefile
-          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu-next/d' drivers/Makefile
+          echo ">>> Cleaning existing KernelSU integration..."
+          rm -rf KernelSU drivers/kernelsu
+          [ -f drivers/Makefile ] && sed -i '/obj-\$(CONFIG_KSU) += kernelsu\//d' drivers/Makefile
           [ -f drivers/Kconfig ] && sed -i '/source "drivers\/kernelsu\/Kconfig"/d' drivers/Kconfig
-          [ -f drivers/Kconfig ] && sed -i '/source "drivers\/kernelsu-next\/Kconfig"/d' drivers/Kconfig
           echo ">>> Cleanup done."
 
       - name: Integrate BakaSU
-        if: ${{ inputs.enable_bakasu && !inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
-          set -e
           cd kernel
           echo ">>> Integrating BakaSU..."
           curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash
@@ -167,40 +144,6 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
-
-      - name: Integrate KernelSU Next
-        if: ${{ inputs.enable_kernelsu_next }}
-        run: |
-          set -e
-          cd kernel
-          echo ">>> Integrating KernelSU Next..."
-          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
-
-          if [ ! -d drivers/kernelsu ] && [ ! -d KernelSU-Next ]; then
-            echo "::error::KernelSU Next integration did not create drivers/kernelsu or KernelSU-Next"
-            ls -la drivers/ | grep -i kernel || true
-            exit 1
-          fi
-
-          DEFCONFIG=$(find arch/arm64/configs -name '*defconfig' | head -n 1 || true)
-          FRAGMENT="$GITHUB_WORKSPACE/kernel-configs/droidspaces-gki.config"
-          ZORN_CFG="$GITHUB_WORKSPACE/configs/zorn_GKI.config"
-
-          apply_config() {
-            local file="$1"
-            [ -f "$file" ] || return 0
-            echo ">>> Enabling KernelSU Next in $file"
-            sed -i '/^CONFIG_KSU=/d' "$file"
-            sed -i '/^CONFIG_KSU_MANUAL_HOOK=/d' "$file"
-            sed -i '/^CONFIG_KSU_KPROBES_HOOK=/d' "$file"
-            echo "CONFIG_KSU=y" >> "$file"
-            echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$file"
-          }
-          [ -n "$DEFCONFIG" ] && apply_config "$DEFCONFIG"
-          [ -f "$FRAGMENT" ] && apply_config "$FRAGMENT"
-          [ -f "$ZORN_CFG" ] && apply_config "$ZORN_CFG"
-
-          echo ">>> KernelSU Next integration OK"
 
       - name: Integrate SUSFS
         if: ${{ inputs.enable_susfs }}
@@ -294,11 +237,6 @@ jobs:
             printf '\nconfig KSU_SUSFS\n\tbool "KernelSU SUSFS support"\n\tdefault y\n' >> fs/Kconfig
           fi
 
-          if [ -f fs/susfs.c ] && ! grep -q "config KSU_SUSFS_ENABLE_LOG" fs/Kconfig; then
-            echo ">>> Fallback: adding KSU_SUSFS_ENABLE_LOG to fs/Kconfig"
-            printf '\nconfig KSU_SUSFS_ENABLE_LOG\n\tbool "KernelSU SUSFS logging"\n\tdefault y\n' >> fs/Kconfig
-          fi
-
           if [ ! -f include/linux/susfs_def.h ]; then
             echo "::error::include/linux/susfs_def.h still missing after copy"
             exit 1
@@ -308,114 +246,6 @@ jobs:
           [ -n "$DEFCONFIG" ] && apply_susfs_config "$DEFCONFIG"
           [ -f "$FRAGMENT" ] && apply_susfs_config "$FRAGMENT"
           [ -f "$ZORN_CFG" ] && apply_susfs_config "$ZORN_CFG"
-
-      - name: Fix SUSFS compile errors (SUSFS_LOGI_RL & copied_size)
-        if: ${{ inputs.enable_susfs }}
-        run: |
-          set -e
-          cd kernel
-          echo ">>> Fixing SUSFS compile errors..."
-
-          if [ ! -f fs/susfs.c ]; then
-            echo "ERROR: fs/susfs.c not found"
-            exit 1
-          fi
-
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          p = Path("fs/susfs.c")
-          text = p.read_text(errors="ignore")
-
-          # ============================================================
-          # 1) SUSFS_LOGI_RL / SUSFS_LOGE_RL fallback
-          # ============================================================
-          uses_rl = "SUSFS_LOGI_RL" in text or "SUSFS_LOGE_RL" in text
-          if not uses_rl:
-              print("SUSFS_LOGI_RL/LOGE_RL tidak digunakan di fs/susfs.c; skip")
-          else:
-              m = re.search(
-                  r'(#ifdef\s+CONFIG_KSU_SUSFS_ENABLE_LOG)(.*?)(#else)(.*?)(#endif)',
-                  text,
-                  re.DOTALL,
-              )
-              if not m:
-                  if "define SUSFS_LOGI_RL" not in text:
-                      header = (
-                          "/* Fallback macros for SUSFS_LOGI_RL / SUSFS_LOGE_RL */\n"
-                          "#ifndef SUSFS_LOGI_RL\n"
-                          "#define SUSFS_LOGI_RL(fmt, ...) do {} while (0)\n"
-                          "#endif\n"
-                          "#ifndef SUSFS_LOGE_RL\n"
-                          "#define SUSFS_LOGE_RL(fmt, ...) do {} while (0)\n"
-                          "#endif\n\n"
-                      )
-                      text = header + text
-                      print("Injected fallback macros at top of fs/susfs.c")
-              else:
-                  else_content = m.group(4)
-                  need_logi = "SUSFS_LOGI_RL" in text and "SUSFS_LOGI_RL" not in else_content
-                  need_loge = "SUSFS_LOGE_RL" in text and "SUSFS_LOGE_RL" not in else_content
-                  if need_logi or need_loge:
-                      add = "\n"
-                      if need_logi:
-                          add += "#ifndef SUSFS_LOGI_RL\n#define SUSFS_LOGI_RL(fmt, ...) do {} while (0)\n#endif\n"
-                      if need_loge:
-                          add += "#ifndef SUSFS_LOGE_RL\n#define SUSFS_LOGE_RL(fmt, ...) do {} while (0)\n#endif\n"
-                      text = text[:m.end(4)] + add + text[m.end(4):]
-                      print(f"Injected fallback into #else block (logi={need_logi}, loge={need_loge})")
-                  else:
-                      print("SUSFS_LOGI_RL / SUSFS_LOGE_RL already defined in #else block")
-
-          # ============================================================
-          # 2) copied_size unused variable
-          # ============================================================
-          if "copied_size" in text and "(void)copied_size;" not in text:
-              pattern = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*=\s*[^;]+;)'
-              if re.search(pattern, text):
-                  text = re.sub(pattern, r'\1\n\t(void)copied_size;', text, count=1)
-                  print("Added (void)copied_size; after initialized declaration")
-              else:
-                  pattern2 = r'(\b(?:int|size_t|ssize_t|long|u32|u64)\s+copied_size\s*;)'
-                  if re.search(pattern2, text):
-                      text = re.sub(pattern2, r'\1\n\t(void)copied_size;', text, count=1)
-                      print("Added (void)copied_size; after declaration")
-                  else:
-                      print("WARNING: copied_size declaration pattern not matched; skipping")
-          else:
-              print("copied_size already handled or not present")
-
-          p.write_text(text)
-          PY
-
-          echo ">>> Verifying fixes:"
-          grep -nE 'SUSFS_LOGI_RL|SUSFS_LOGE_RL' fs/susfs.c | head -n 12 || true
-          grep -n 'copied_size' fs/susfs.c | head -n 5 || true
-          echo ">>> SUSFS compile error fixes applied"
-
-      - name: Suppress SUSFS unused-function warnings
-        if: ${{ inputs.enable_susfs }}
-        run: |
-          set -e
-          cd kernel
-          echo ">>> Suppressing unused-function warnings for fs/susfs.o..."
-
-          if [ ! -f fs/Makefile ]; then
-            echo "ERROR: fs/Makefile not found"
-            exit 1
-          fi
-
-          if grep -q 'CFLAGS_susfs.o' fs/Makefile; then
-            echo ">>> CFLAGS_susfs.o already present in fs/Makefile; skipping."
-          else
-            echo ">>> Adding CFLAGS_susfs.o += -Wno-unused-function to fs/Makefile"
-            echo 'CFLAGS_susfs.o += -Wno-unused-function' >> fs/Makefile
-          fi
-
-          echo ">>> Verifying:"
-          grep -n 'CFLAGS_susfs.o' fs/Makefile || true
-          echo ">>> Unused-function warnings for fs/susfs.o suppressed"
 
       - name: Integrate NoMount
         if: ${{ inputs.enable_nomount }}
@@ -490,7 +320,7 @@ jobs:
           echo ">>> WireGuard/IPSet config applied"
 
       - name: Add manual ksu_handle_setresuid hook
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -534,7 +364,7 @@ jobs:
           grep -n "ksu_handle_setresuid" kernel/sys.c
 
       - name: Add manual ksu_handle_execveat hook
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -599,7 +429,7 @@ jobs:
           grep -n "ksu_handle_execveat\|ksu_handle_post_execveat" fs/exec.c
 
       - name: Add remaining manual KSU hooks
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
           python3 - <<'PY'
@@ -736,22 +566,22 @@ jobs:
           PY
 
       - name: Fix missing ksu_late_loaded declaration
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
           echo ">>> Checking and patching ksu_late_loaded..."
 
-          for h in $(find drivers/kernelsu KernelSU KernelSU-Next -name 'ksu.h' 2>/dev/null || true); do
+          for h in $(find drivers/kernelsu KernelSU -name 'ksu.h' 2>/dev/null || true); do
             if ! grep -q 'ksu_late_loaded' "$h"; then
               echo ">>> Appending extern declaration to $h"
               echo "extern bool ksu_late_loaded;" >> "$h"
             fi
           done
 
-          INIT_C=$(find drivers/kernelsu KernelSU KernelSU-Next -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
+          INIT_C=$(find drivers/kernelsu KernelSU -path '*/core/init.c' 2>/dev/null | head -n 1 || true)
           if [ -n "$INIT_C" ] && grep -q 'ksu_late_loaded' "$INIT_C"; then
             if ! grep -qE '(extern[[:space:]]+bool[[:space:]]+ksu_late_loaded|bool[[:space:]]+ksu_late_loaded)' "$INIT_C"; then
-              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU KernelSU-Next 2>/dev/null; then
+              if grep -rqE '(^|[^a-zA-Z0-9_])bool[[:space:]]+ksu_late_loaded([[:space:]]*=|[[:space:]]*;)' drivers/kernelsu KernelSU 2>/dev/null; then
                 DECL="extern bool ksu_late_loaded;"
               else
                 DECL="bool ksu_late_loaded = false;"
@@ -764,14 +594,14 @@ jobs:
                 sed -i "1i ${DECL}" "$INIT_C"
               fi
             else
-              echo ">>> ksu_late_loaded already declared in $INIT_C"
+              echo ">>> ksu_late_loaded sudah dideklarasikan di $INIT_C"
             fi
           else
-            echo ">>> init.c referencing ksu_late_loaded not found; skipping."
+            echo ">>> Tidak ditemukan init.c yang menggunakan ksu_late_loaded; lewati."
           fi
 
       - name: Fix conflicting escape_to_root_for_init signature
-        if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
+        if: ${{ inputs.enable_bakasu }}
         run: |
           cd kernel
           echo ">>> Fixing escape_to_root_for_init signature conflict..."
@@ -779,7 +609,7 @@ jobs:
           import re
           from pathlib import Path
 
-          roots = [Path("drivers/kernelsu"), Path("KernelSU"), Path("KernelSU-Next")]
+          roots = [Path("drivers/kernelsu"), Path("KernelSU")]
           c_files = []
           h_files = []
 
@@ -813,7 +643,7 @@ jobs:
                   else:
                       print(f"Header {hf} already matches or not found")
           PY
-          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU KernelSU-Next 2>/dev/null || true
+          grep -rnE 'escape_to_root_for_init' drivers/kernelsu KernelSU 2>/dev/null || true
 
       - name: Apply Droidspaces kABI patch
         run: |
@@ -927,7 +757,7 @@ jobs:
                      KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_ENABLE_LOG \
                      KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG; do
             if grep -q "^CONFIG_${opt}=" "$OUT_DIR/.config" 2>/dev/null || \
-               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig KernelSU-Next/Kconfig fs/Kconfig 2>/dev/null; then
+               grep -q "config ${opt}$" drivers/Kconfig drivers/*/Kconfig KernelSU/Kconfig fs/Kconfig 2>/dev/null; then
               scripts/config --file "$OUT_DIR/.config" -e "$opt" 2>/dev/null || true
             fi
           done
@@ -955,22 +785,6 @@ jobs:
           info "Resolving the config with olddefconfig"
           make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          # ============================================================
-          # POST-OLDDEFCONFIG: paksa CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          # ============================================================
-          if [ -f fs/susfs.c ] && grep -q 'CONFIG_KSU_SUSFS_ENABLE_LOG' fs/susfs.c; then
-            info "Forcing CONFIG_KSU_SUSFS_ENABLE_LOG=y after olddefconfig"
-            if grep -q '^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' "$OUT_DIR/.config"; then
-              sed -i 's/^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set/CONFIG_KSU_SUSFS_ENABLE_LOG=y/' "$OUT_DIR/.config"
-            elif ! grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$OUT_DIR/.config"; then
-              echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y' >> "$OUT_DIR/.config"
-            fi
-            make O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-            grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$OUT_DIR/.config" \
-              || die "CONFIG_KSU_SUSFS_ENABLE_LOG=y still missing after forced edit"
-            info "CONFIG_KSU_SUSFS_ENABLE_LOG=y verified in .config"
-          fi
-
           if grep -q '^CONFIG_LOCALVERSION_AUTO=y' "$OUT_DIR/.config"; then
             info "LOCALVERSION_AUTO re-enabled; forcing disable again"
             sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$OUT_DIR/.config"
@@ -983,7 +797,7 @@ jobs:
             LV_VAL="${LV_LINE#CONFIG_LOCALVERSION=}"
             info "CONFIG_LOCALVERSION=${LV_VAL}"
           else
-            info "CONFIG_LOCALVERSION not set"
+            info "CONFIG_LOCALVERSION tidak diset"
           fi
 
           for c in SYSVIPC IPC_NS PID_NS UTS_NS DEVTMPFS; do
@@ -1006,15 +820,16 @@ jobs:
             info "CONFIG_IP_SET is enabled"
           fi
 
+          # Verifikasi kernelrelease sebelum build
           KREL="$(make -s O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null || echo unknown)"
           info "Final kernel release string: $KREL"
           if echo "$KREL" | grep -qE '(-dirty|-g[0-9a-f]{7,})'; then
-            die "Kernel release still contains git-hash/dirty suffix: $KREL"
+            die "Kernel release masih ada suffix git-hash/dirty: $KREL"
           fi
           if ! echo "$KREL" | grep -q 'Predator-Apex'; then
-            die "Kernel release does not contain -Predator-Apex: $KREL"
+            die "Kernel release tidak mengandung -Predator-Apex: $KREL"
           fi
-          info "Kernel release clean with -Predator-Apex brand"
+          info "Kernel release bersih dengan brand -Predator-Apex"
 
           echo ">>> Building Image with clang: $(clang --version | head -n1)"
           make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
@@ -1039,7 +854,7 @@ jobs:
 
           if [ "$BUILD_RC" -ne 0 ]; then
             echo "=========================================="
-            echo ">>> ERROR SUMMARY FROM build.log:"
+            echo ">>> RINGKASAN ERROR DARI build.log:"
             echo "=========================================="
             grep -nE 'error:|fatal error:|undefined reference|No rule to make target|modpost:|ld\.lld: error:|Error [0-9]' \
               "$GITHUB_WORKSPACE/build.log" | tail -n 120 || true
@@ -1063,7 +878,7 @@ jobs:
           chmod +x scripts/package-anykernel3.sh
           IMAGE="$IMAGE" OUT_ZIP="$OUT_ZIP" \
           DEVICE_CODENAME="$DEVICE_CODENAME" \
-          KERNEL_STRING="Droidspaces (6.1) BakaSU/KernelSU-Next+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
+          KERNEL_STRING="Droidspaces (6.1) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
           bash scripts/package-anykernel3.sh
 
       - name: Upload kernel Image
@@ -1091,96 +906,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
 
-  build-manager:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    if: ${{ inputs.enable_bakasu || inputs.enable_kernelsu_next }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build BakaSU Manager
-        if: ${{ inputs.enable_bakasu }}
-        run: |
-          set -e
-          echo ">>> Cloning BakaSU repository..."
-          git clone --depth 1 --branch main https://github.com/Baka-SU/BakaSU.git bakasu
-          cd bakasu/manager
-          chmod +x gradlew
-          echo ">>> Building BakaSU Manager APK..."
-          ./gradlew assembleRelease
-          echo ">>> BakaSU Manager APK built:"
-          find app/build/outputs/apk/release -name '*.apk' -ls
-
-      - name: Upload BakaSU Manager APK
-        if: ${{ inputs.enable_bakasu }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: BakaSU-Manager
-          path: bakasu/manager/app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-
-      - name: Clone KernelSU Next and Build ksud (arm64)
-        if: ${{ inputs.enable_kernelsu_next }}
-        run: |
-          set -e
-          echo ">>> Cloning KernelSU-Next repository (branch: dev)..."
-          git clone --depth 1 --branch dev https://github.com/KernelSU-Next/KernelSU-Next.git kernelsu-next
-          cd kernelsu-next
-
-          echo ">>> Installing Rust and Android target..."
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-          source "$HOME/.cargo/env"
-          rustup target add aarch64-linux-android
-
-          echo ">>> Building ksud for arm64 with cross..."
-          cargo install cross --git https://github.com/cross-rs/cross --rev 66845c1 || true
-
-          cd userspace/ksud
-          if cross build --release --target aarch64-linux-android; then
-            KSUD_BIN="target/aarch64-linux-android/release/ksud"
-            if [ -f "$KSUD_BIN" ]; then
-              mkdir -p ../../manager/app/src/main/jniLibs/arm64-v8a
-              cp "$KSUD_BIN" ../../manager/app/src/main/jniLibs/arm64-v8a/libksud.so
-              echo ">>> ksud copied to jniLibs/arm64-v8a/libksud.so"
-            else
-              echo "::warning::ksud binary not found after build"
-            fi
-          else
-            echo "::warning::ksud build failed; manager will be built without bundled ksud"
-          fi
-
-      - name: Build KernelSU Next Manager
-        if: ${{ inputs.enable_kernelsu_next }}
-        run: |
-          set -e
-          cd kernelsu-next/manager
-          chmod +x gradlew
-          echo ">>> Building KernelSU Next Manager APK..."
-          ./gradlew clean assembleRelease
-          echo ">>> KernelSU Next Manager APK built:"
-          find app/build/outputs/apk/release -name '*.apk' -ls
-
-      - name: Upload KernelSU Next Manager APK
-        if: ${{ inputs.enable_kernelsu_next }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: KernelSU-Next-Manager
-          path: kernelsu-next/manager/app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-
   release:
-    needs: [build, build-manager]
+    needs: build
     if: ${{ inputs.publish_release }}
     runs-on: ubuntu-24.04
     steps:
@@ -1189,29 +916,45 @@ jobs:
         with:
           path: dist
 
-      - name: Prepare manager APK from build artifacts
+      - name: Fetch BakaSU Manager APK (standalone)
+        if: ${{ inputs.enable_bakasu }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist/apps
-          if [ "${{ inputs.enable_bakasu }}" = "true" ]; then
-            APK=$(find dist/BakaSU-Manager -name '*.apk' | head -n1 || true)
-            if [ -n "$APK" ]; then
-              cp "$APK" dist/apps/BakaSU-Manager.apk
-              echo ">>> Saved dist/apps/BakaSU-Manager.apk"
-            else
-              echo "::warning::BakaSU Manager APK artifact not found"
+          echo ">>> Fetching BakaSU Manager APK..."
+
+          APK=""
+          TMP=/tmp/bakasu-manager
+          rm -rf "$TMP"; mkdir -p "$TMP"
+
+          for url in \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" \
+            "https://nightly.link/Baka-SU/BakaSU/workflows/build/main/Manager-release.zip"; do
+            echo "Trying $url"
+            if curl -L --retry 3 -f -o "$TMP/dl.zip" "$url"; then
+              unzip -q -o "$TMP/dl.zip" -d "$TMP" || true
+              APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
+              if [ -n "$APK" ]; then echo "Found via nightly.link"; break; fi
             fi
+          done
+
+          if [ -z "$APK" ]; then
+            gh release download --repo Baka-SU/BakaSU --pattern '*.apk' --dir "$TMP" --clobber || true
+            APK=$(find "$TMP" -type f -name '*.apk' | head -n1 || true)
           fi
-          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
-            APK=$(find dist/KernelSU-Next-Manager -name '*.apk' | head -n1 || true)
-            if [ -n "$APK" ]; then
-              cp "$APK" dist/apps/KernelSU-Next-Manager.apk
-              echo ">>> Saved dist/apps/KernelSU-Next-Manager.apk"
-            else
-              echo "::warning::KernelSU Next Manager APK artifact not found"
-            fi
+
+          if [ -z "$APK" ]; then
+            echo "::warning::BakaSU Manager not found, using KernelSU Official Manager (compatible)"
+            gh release download --repo tiann/KernelSU --pattern '*.apk' --dir "$TMP/ksu" --clobber || true
+            APK=$(find "$TMP/ksu" -type f -name '*.apk' | head -n1 || true)
           fi
-          ls -lh dist/apps/ 2>/dev/null || true
+
+          [ -n "$APK" ] || { echo "::error::No Manager APK found"; exit 1; }
+          cp "$APK" dist/apps/BakaSU-Manager.apk
+          echo ">>> Saved dist/apps/BakaSU-Manager.apk"
+          ls -lh dist/apps/BakaSU-Manager.apk
 
       - name: Fetch SUSFS Module ZIP (standalone)
         if: ${{ inputs.enable_susfs }}
@@ -1285,6 +1028,7 @@ jobs:
           TMP=/tmp/android-linux-tools
           rm -rf "$TMP"; mkdir -p "$TMP"
 
+          # Try nightly.link first
           for url in \
             "https://nightly.link/ivangotoy/android-linux-tools/workflows/build/master/android-linux-tools.zip"; do
             echo "Trying $url"
@@ -1315,20 +1059,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-
-          if [ "${{ inputs.enable_kernelsu_next }}" = "true" ]; then
-            TAG="droidspaces-6.1-zorn-ksunext"
-            MANAGER_LABEL="KernelSU Next (manual hooks) — APK built from source in this run"
-            TITLE_SUFFIX="KernelSU-Next+SUSFS+NoMount+WireGuard+IPSet"
-          elif [ "${{ inputs.enable_bakasu }}" = "true" ]; then
-            TAG="droidspaces-6.1-zorn-bakasu"
-            MANAGER_LABEL="BakaSU (manual hooks) — APK built from source in this run"
-            TITLE_SUFFIX="BakaSU+SUSFS+NoMount+WireGuard+IPSet"
-          else
-            TAG="droidspaces-6.1-zorn-stock"
-            MANAGER_LABEL="None (stock)"
-            TITLE_SUFFIX="Stock+SUSFS+NoMount+WireGuard+IPSet"
-          fi
+          TAG="droidspaces-6.1-zorn"
 
           echo "Artifacts:"
           find dist -type f -printf '  %p  %s bytes\n'
@@ -1338,35 +1069,31 @@ jobs:
           [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) containers.
 
           ## Features
-          - **Root manager**: \`${MANAGER_LABEL}\`
           - **BakaSU**: ${{ inputs.enable_bakasu && 'Enabled' || 'Disabled' }}
-          - **KernelSU Next**: ${{ inputs.enable_kernelsu_next && 'Enabled' || 'Disabled' }}
           - **SUSFS**: ${{ inputs.enable_susfs && 'Enabled' || 'Disabled' }}
           - **NoMount**: ${{ inputs.enable_nomount && 'Enabled' || 'Disabled' }}
           - **WireGuard**: ${{ inputs.enable_wireguard && 'Enabled' || 'Disabled' }}
           - **IPSet**: ${{ inputs.enable_ipset && 'Enabled' || 'Disabled' }}
           - **Device config**: \`configs/zorn_GKI.config\`
-          - **Manager APK**: compiled from source in the same workflow run (no external download).
-          - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` in \`scripts/setlocalversion\`, brand \`-Predator-Apex\` also added there.
+          - **Clean version string**: strip \`-g<sha>\` / \`-dirty\` dilakukan di \`scripts/setlocalversion\`, brand \`-Predator-Apex\` ditambahkan di sana juga.
 
-          ## File list (separate downloads)
+          ## Daftar file (terpisah, unduh satu per satu)
 
-          | File | Description |
+          | File | Deskripsi |
           | --- | --- |
-          | \`AnyKernel3_zorn_droidspaces.zip\` | Flashable kernel via recovery/AnyKernel3 |
-          | \`Image\` | Raw arm64 kernel image |
-          | \`BakaSU-Manager.apk\` | BakaSU Manager app (built from source) |
-          | \`KernelSU-Next-Manager.apk\` | KernelSU Next Manager app (built from source) |
-          | \`SUSFS-Module.zip\` | SUSFS module for KernelSU-family managers |
-          | \`NoMount-Metamodule.zip\` | NoMount metamodule for KernelSU-family managers |
-          | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, etc.) |
+          | \`AnyKernel3_zorn_droidspaces.zip\` | Kernel flashable via recovery/AnyKernel3 |
+          | \`Image\` | Kernel image mentah (arm64) |
+          | \`BakaSU-Manager.apk\` | Aplikasi manajer BakaSU / KernelSU Manager |
+          | \`SUSFS-Module.zip\` | Modul SUSFS untuk manajer BakaSU/KernelSU |
+          | \`NoMount-Metamodule.zip\` | Metamodule NoMount untuk manajer BakaSU/KernelSU |
+          | \`android-linux-tools.zip\` | Userspace tools (ipset, wg, nft, dll.) |
 
-          ## Install steps
-          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` via recovery.
-          2. Install the matching Manager APK (\`BakaSU-Manager.apk\` or \`KernelSU-Next-Manager.apk\`).
-          3. Open the Manager, flash \`SUSFS-Module.zip\` as a module.
-          4. Flash \`NoMount-Metamodule.zip\` as a module (if available).
-          5. Flash \`android-linux-tools.zip\` as a module (for ipset/wg CLI).
+          ## Cara pasang
+          1. Flash \`AnyKernel3_zorn_droidspaces.zip\` lewat recovery.
+          2. Install \`BakaSU-Manager.apk\`.
+          3. Buka BakaSU Manager, lalu flash \`SUSFS-Module.zip\` sebagai modul.
+          4. Flash \`NoMount-Metamodule.zip\` sebagai modul (jika tersedia).
+          5. Flash \`android-linux-tools.zip\` sebagai modul (untuk ipset/wg CLI).
           6. Reboot.
 
           | | |
@@ -1375,10 +1102,10 @@ jobs:
           | KMI | generation 11, matches \`6.1.x-android14-11-*\` |
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
           | Toolchain | clang-r487747c |
-          | Integrated root | ${MANAGER_LABEL} |
+          | Integrated root | BakaSU (manual hooks) |
           | Integrated hiding | SUSFS + NoMount |
           | Networking | WireGuard + IPSet |
-          | Version string | \`6.1.x-Predator-Apex\` (no \`-g<sha>\` / \`-dirty\`) |
+          | Version string | \`6.1.x-Predator-Apex\` (tanpa \`-g<sha>\` / \`-dirty\`) |
 
           Built by GitHub Actions from commit \`${GITHUB_SHA}\`.
           EOF
@@ -1388,7 +1115,6 @@ jobs:
             "dist/Image-zorn-droidspaces/Image"
           )
           [ -f "dist/apps/BakaSU-Manager.apk" ] && FILES+=("dist/apps/BakaSU-Manager.apk")
-          [ -f "dist/apps/KernelSU-Next-Manager.apk" ] && FILES+=("dist/apps/KernelSU-Next-Manager.apk")
           [ -f "dist/modules/SUSFS-Module.zip" ] && FILES+=("dist/modules/SUSFS-Module.zip")
           [ -f "dist/modules/NoMount-Metamodule.zip" ] && FILES+=("dist/modules/NoMount-Metamodule.zip")
           [ -f "dist/tools/android-linux-tools.zip" ] && FILES+=("dist/tools/android-linux-tools.zip")
@@ -1398,7 +1124,7 @@ jobs:
             gh release upload "$TAG" --repo "$REPO" --clobber "${FILES[@]}"
           else
             gh release create "$TAG" --repo "$REPO" \
-              --title "Droidspaces (6.1, zorn) ${TITLE_SUFFIX} Predator-Apex" \
+              --title "Droidspaces (6.1, zorn) BakaSU+SUSFS+NoMount+WireGuard+IPSet Predator-Apex" \
               --notes-file notes.md \
               "${FILES[@]}"
           fi
