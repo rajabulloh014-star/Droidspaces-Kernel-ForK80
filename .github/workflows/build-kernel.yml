@@ -59,7 +59,7 @@ jobs:
       KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Evolution-X-Devices/kernel_xiaomi_sm8650' }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch || 'cnb' }}
       DEVICE_CODENAME: zorn
-      CLANG_VERSION: r487747c
+      CLANG_URL: https://kota.klozz.dev/downloads/Yuki-Clang-24.0.0-0ea123d-20261113.tar.zst
 
     steps:
       - name: Checkout build config
@@ -84,24 +84,49 @@ jobs:
 
       - name: Fetch clang toolchain
         run: |
-          BASE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads"
-          for ref in main-kernel-build-2023 main-kernel-build-2024; do
-            url="$BASE/$ref/clang-${CLANG_VERSION}.tar.gz"
-            echo "Trying $url"
-            if curl -LSsf --retry 3 -o clang.tar.gz "$url" && tar -tzf clang.tar.gz >/dev/null 2>&1; then
-              echo "Downloaded from $ref"
-              break
-            fi
-            echo "  not available on $ref"
-            rm -f clang.tar.gz
-          done
-          [ -f clang.tar.gz ] || { echo "::error::Could not download clang"; exit 1; }
+          set -euo pipefail
+          echo "Downloading Yuki Clang toolchain from $CLANG_URL ..."
+          curl -fLSs --retry 5 --retry-delay 3 --connect-timeout 30 -o /tmp/clang.tar.zst "$CLANG_URL"
+          [ -s /tmp/clang.tar.zst ] || { echo "::error::Downloaded clang archive is empty"; exit 1; }
+
+          rm -rf "$HOME/clang"
           mkdir -p "$HOME/clang"
-          tar -xzf clang.tar.gz -C "$HOME/clang"
-          rm -f clang.tar.gz
-          [ -x "$HOME/clang/bin/clang" ] || { echo "::error::clang archive empty"; exit 1; }
+
+          echo "Extracting Yuki Clang (.tar.zst)..."
+          tar --zstd -xf /tmp/clang.tar.zst -C "$HOME/clang"
+          rm -f /tmp/clang.tar.zst
+
+          # Flatten nested toolchain directory if present
+          if [ ! -x "$HOME/clang/bin/clang" ]; then
+            CLANG_BIN="$(find "$HOME/clang" -maxdepth 4 \( -type f -o -type l \) -path '*/bin/clang' | head -n 1 || true)"
+            if [ -n "$CLANG_BIN" ]; then
+              CLANG_ROOT="$(dirname "$(dirname "$CLANG_BIN")")"
+              echo "Nested toolchain root detected: $CLANG_ROOT; flattening into $HOME/clang"
+              shopt -s dotglob nullglob
+              mv "$CLANG_ROOT"/* "$HOME/clang/"
+              rmdir "$CLANG_ROOT" 2>/dev/null || true
+            fi
+          fi
+
+          [ -x "$HOME/clang/bin/clang" ] || {
+            echo "::error::clang binary not found after extraction"
+            ls -la "$HOME/clang"
+            find "$HOME/clang" -maxdepth 3 -ls | head -n 50 || true
+            exit 1
+          }
+
+          echo ">>> Clang version:"
           "$HOME/clang/bin/clang" --version
-          echo "$HOME/clang/bin" >>"$GITHUB_PATH"
+
+          if [ -x "$HOME/clang/bin/ld.lld" ]; then
+            echo ">>> LLD version:"
+            "$HOME/clang/bin/ld.lld" --version
+          else
+            echo "::error::ld.lld not found in $HOME/clang/bin"
+            exit 1
+          fi
+
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
 
       - name: Clone kernel source
         run: |
@@ -1101,7 +1126,7 @@ jobs:
           | Kernel | Linux 6.1, \`android14-6.1\`, arm64 |
           | KMI | generation 11, matches \`6.1.x-android14-11-*\` |
           | Source | \`${KERNEL_REPO:-Evolution-X-Devices/kernel_xiaomi_sm8650}\` |
-          | Toolchain | clang-r487747c |
+          | Toolchain | Yuki Clang 24.0.0git (\`0ea123d\`, 2026-11-13, Binutils 2.47, +bolt +pgo +lto +polly) |
           | Integrated root | BakaSU (manual hooks) |
           | Integrated hiding | SUSFS + NoMount |
           | Networking | WireGuard + IPSet |
